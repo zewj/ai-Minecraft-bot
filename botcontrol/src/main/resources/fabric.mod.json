@@ -1,0 +1,21 @@
+{
+	"schemaVersion": 1,
+	"id": "botcontrol",
+	"version": "${version}",
+	"name": "Bot Control",
+	"description": "A control panel for botswarm bots: orders, a status overlay, .litematic uploads and building, and access management, all through normal chat.",
+	"authors": [],
+	"license": "CC0-1.0",
+	"environment": "client",
+	"entrypoints": {
+		"client": [
+			"botcontrol.BotControl"
+		]
+	},
+	"depends": {
+		"fabricloader": ">=0.20.1",
+		"minecraft": "~26.3",
+		"java": ">=25",
+		"fabric-api": "*"
+	}
+}

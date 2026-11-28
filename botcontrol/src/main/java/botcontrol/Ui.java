@@ -1,0 +1,92 @@
+package botcontrol;
+
+import net.minecraft.client.gui.Font;
+import net.minecraft.client.gui.GuiGraphicsExtractor;
+
+import java.util.Locale;
+
+/** The palette and the few drawing primitives the panel, the HUD and the toasts share. */
+final class Ui {
+	private Ui() {}
+
+	static final int PANEL = 0xE0101418;
+	static final int CARD = 0xFF1C2228;
+	static final int CARD_HOVER = 0xFF20282F;
+	static final int CONTROL = 0xFF2A323A;
+	static final int CONTROL_HOVER = 0xFF333D46;
+	static final int CONTROL_DOWN = 0xFF232A31;
+	static final int FIELD = 0xFF151A1F;
+	static final int SELECTED = 0xFF1E3836;
+	static final int ACCENT = 0xFF3FB6A8;
+	static final int ACCENT_HOVER = 0xFF4CC3B5;
+	static final int ACCENT_DOWN = 0xFF379E92;
+	static final int ON_ACCENT = 0xFF0C1716;
+	static final int TEXT = 0xFFE6EDF3;
+	static final int MUTED = 0xFF8B98A5;
+	static final int FAINT = 0xFF5C6773;
+	static final int OK = 0xFF5BBF7A;
+	static final int BUSY = 0xFFD9A441;
+	static final int BAD = 0xFFD8615C;
+	static final int FOOD = 0xFFAAB4BE;
+
+	/** A rectangle with 2px rounded corners. The rows never overlap, so translucent colors stay even. */
+	static void round(GuiGraphicsExtractor g, int x, int y, int w, int h, int color) {
+		g.fill(x + 2, y, x + w - 2, y + 1, color);
+		g.fill(x + 1, y + 1, x + w - 1, y + 2, color);
+		g.fill(x, y + 2, x + w, y + h - 2, color);
+		g.fill(x + 1, y + h - 2, x + w - 1, y + h - 1, color);
+		g.fill(x + 2, y + h - 1, x + w - 2, y + h, color);
+	}
+
+	/** A rounded rectangle with a 1px border. Opaque colors only. */
+	static void framed(GuiGraphicsExtractor g, int x, int y, int w, int h, int fill, int border) {
+		round(g, x, y, w, h, border);
+		round(g, x + 1, y + 1, w - 2, h - 2, fill);
+	}
+
+	/** A thin bar: an empty track and a filled part, fraction 0 to 1. */
+	static void bar(GuiGraphicsExtractor g, int x, int y, int w, int h, float fraction, int color) {
+		g.fill(x, y, x + w, y + h, CONTROL);
+		int filled = Math.round(w * Math.clamp(fraction, 0f, 1f));
+		if (filled > 0) g.fill(x, y, x + filled, y + h, color);
+	}
+
+	/** A 4px round status dot. */
+	static void dot(GuiGraphicsExtractor g, int x, int y, int color) {
+		g.fill(x + 1, y, x + 3, y + 1, color);
+		g.fill(x, y + 1, x + 4, y + 3, color);
+		g.fill(x + 1, y + 3, x + 3, y + 4, color);
+	}
+
+	/** A section heading: upper case, secondary color. */
+	static void heading(GuiGraphicsExtractor g, Font font, String text, int x, int y) {
+		g.text(font, text.toUpperCase(Locale.ROOT), x, y, MUTED, false);
+	}
+
+	/** The text cut to a width, with an ellipsis when it had to be cut. */
+	static String fit(Font font, String text, int width) {
+		if (font.width(text) <= width) return text;
+		return font.plainSubstrByWidth(text, Math.max(0, width - font.width("..."))) + "...";
+	}
+
+	static void textRight(GuiGraphicsExtractor g, Font font, String text, int right, int y, int color) {
+		g.text(font, text, right - font.width(text), y, color, false);
+	}
+
+	/** Green when fine, amber when working, red when hurt or stuck, grey before the first status. */
+	static int status(Swarm.Bot bot) {
+		if (bot.mode.isEmpty()) return FAINT;
+		if (bot.inTrouble()) return BAD;
+		return bot.busy() ? BUSY : OK;
+	}
+
+	static int health(int hp) {
+		return hp > 12 ? OK : hp > 6 ? BUSY : BAD;
+	}
+
+	/** The color with its alpha scaled by {@code alpha} (0 to 1). */
+	static int fade(int color, float alpha) {
+		int a = Math.round(((color >>> 24) & 0xFF) * Math.clamp(alpha, 0f, 1f));
+		return (a << 24) | (color & 0xFFFFFF);
+	}
+}

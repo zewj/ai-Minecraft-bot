@@ -1,0 +1,21 @@
+# Only the bot and the control mod live in this repo.
+/*
+!/.gitignore
+!/README.md
+!/botswarm/
+!/botcontrol/
+
+# Private or machine-specific bot files
+botswarm/target/
+botswarm/accounts.txt
+botswarm/authorized.txt
+botswarm/supply.txt
+botswarm/placement_rules.txt
+botswarm/schematics/
+botswarm/PLAN.md
+
+# Mod build output and dev client
+botcontrol/.gradle/
+botcontrol/build/
+botcontrol/run/
+*.log
