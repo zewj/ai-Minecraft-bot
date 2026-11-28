@@ -20,9 +20,14 @@ Everything travels through normal Minecraft chat, so it works on any server with
 | `goto x y z` / `goto x z` / `goto y` | any | Baritone-style goto: digs, pillars and bridges if it has to |
 | `mine <targets> [count]` | any | Mine blocks and collect the drops. `<targets>` is a comma-separated list of block ids (`diamond_ore,deepslate_diamond_ore`) or an alias (`logs`, `ores`, `diamonds`, `iron`, `coal`, `gold`, `redstone`, `lapis`, `emerald`, `copper`, `quartz`, `debris`, `stone`). `count` defaults to unlimited (stops when the inventory is full). |
 | `chop` | any | Same as `mine logs` |
+| `farm [radius]` | any | Harvest ripe crops (wheat, carrots, potatoes, beetroots, nether wart) within `radius` blocks (default 16, at most 48) of where the order was given, and replant them. Keeps going until `stop`. |
 | `give [player]` | any | Walk to the player (default: the sender) and throw them everything that isn't gear or food |
 | `build <file> [x y z] [rot=0\|90\|180\|270] [mirror=none\|lr\|fb]` | any | Build `schematics/<file>.litematic` with its origin at x y z (default: the sender's feet). `rot` is clockwise, and `mirror` applies before rotation, the same as Litematica's placement. Every bot that receives the command helps. |
 | `clear x1 y1 z1 x2 y2 z2` | any | Dig out everything in the box |
+| `resume` | any | Start the saved builds again. Builds are saved to `jobs.txt` until they finish, so they survive `stop`, crashes and restarts. With `auto_resume` in botswarm.toml, a restart picks them up by itself. |
+| `resume clear` | any | Forget every saved build |
+| `buildinfo` | any | Progress of each running build: blocks done, still to dig and place, floating blocks, materials still needed, and failure reasons, including a few blocks it gave up on |
+| `creative auto\|on\|off` | any | Creative behaviour: `auto` follows the server's gamemode, `on` and `off` force it. In creative the bots fly, conjure any block, place against air and skip scaffolding, restocking, eating and fleeing. |
 | `supply add x y z` / `supply remove x y z` / `supply list` / `supply clear` | any | Chests the builder restocks from |
 | `materials <file>` | any | Material list of a schematic |
 | `schematics` | any | List the schematic files the bots have |
@@ -39,7 +44,12 @@ All replies are whispered to the sender.
 
 ```
 @bc bots role=<owner|user> names=<bot1>,<bot2>,...
-@bc st <bot> mode=<idle|follow|goto|mine|build|clear|give|flee> hp=<0-20> food=<0-20> pos=<x>,<y>,<z> | <free text: what it is doing / progress>
+@bc st <bot> mode=<idle|follow|goto|mine|build|farm|give|flee> gm=<survival|creative|adventure|spectator> nav=<ok|stuck|flying> hp=<0-20> food=<0-20> pos=<x>,<y>,<z> | <free text: what it is doing / progress>
+```
+
+`gm` and `nav` were added in v2. Readers must accept lines without them (from v1 bots) and ignore unknown `key=value` pairs before the ` | `.
+
+```
 @bc msg <free text>                      general reply or error, show it in the log
 @bc schem <file1>,<file2>,...            reply to `schematics` (no .litematic suffix)
 @bc auth <player1>,<player2>,...         reply to `authlist`

@@ -1,0 +1,169 @@
+//! Everything the bots say: paced chat, status lines, and status pushed to mod users.
+
+use std::{
+    sync::atomic::Ordering::SeqCst,
+    time::{Duration, Instant},
+};
+
+use azalea::prelude::*;
+
+use crate::{combat, config, gamemode, state::State, survival::is_kept};
+
+/// Queue a chat line (or a `/command`). Long lines are split so each fits in one message.
+pub fn say(state: &State, text: impl Into<String>) {
+    let text = text.into();
+    let mut outbox = state.outbox.lock();
+    // A whisper's prefix ("/msg name @bc msg ") has to be repeated on every piece.
+    let (prefix, body) = match text.strip_prefix("/msg ").and_then(|rest| rest.split_once(' ')) {
+        Some((name, rest)) => {
+            let tag = if rest.starts_with("@bc msg ") { "@bc msg " } else { "" };
+            (format!("/msg {name} {tag}"), rest.strip_prefix(tag).unwrap_or(rest).to_string())
+        }
+        None => (String::new(), text.clone()),
+    };
+    // 256 is the server's limit for the message text; leave room for the prefix.
+    let room = 240 - prefix.len().min(60);
+    for piece in split_message(&body, room) {
+        if outbox.len() >= 40 {
+            outbox.pop_front();
+        }
+        outbox.push_back(format!("{prefix}{piece}"));
+    }
+}
+
+pub fn split_message(text: &str, room: usize) -> Vec<String> {
+    let mut pieces = Vec::new();
+    let mut current = String::new();
+    for word in text.split(' ') {
+        if !current.is_empty() && current.chars().count() + 1 + word.chars().count() > room {
+            pieces.push(std::mem::take(&mut current));
+        }
+        if !current.is_empty() {
+            current.push(' ');
+        }
+        current.push_str(word);
+        // A single word longer than the room (unlikely) gets cut.
+        while current.chars().count() > room {
+            let cut: String = current.chars().take(room).collect();
+            current = current.chars().skip(room).collect();
+            pieces.push(cut);
+        }
+    }
+    if !current.is_empty() {
+        pieces.push(current);
+    }
+    pieces
+}
+
+/// Vanilla adds 20 to a spam counter per message, takes 1 off per tick and kicks above 200.
+/// One message every 22 ticks (the default pace) keeps it falling.
+pub fn flush(bot: &Client, state: &State, tick: u64) {
+    let last = state.last_sent_tick.load(SeqCst);
+    if tick >= last && tick - last < config::get().chat.pace_ticks {
+        return;
+    }
+    if let Some(line) = state.outbox.lock().pop_front() {
+        tracing::debug!(bot = %bot.username(), "say: {line}");
+        bot.chat(line);
+        state.last_sent_tick.store(tick, SeqCst);
+    }
+}
+
+/// Remember a mod user, so status gets pushed to them.
+pub fn add_watcher(state: &State, name: &str) {
+    let mut watchers = state.watchers.lock();
+    watchers.retain(|(n, _)| !n.eq_ignore_ascii_case(name));
+    watchers.push((name.to_string(), Instant::now()));
+}
+
+/// Push `@bc st` to mod users when the mode or navigation state changes, and regularly while busy.
+pub fn push_status(bot: &Client, state: &State, tick: u64) {
+    state.watchers.lock().retain(|(_, since)| since.elapsed() < Duration::from_secs(30 * 60));
+    if state.watchers.lock().is_empty() {
+        return;
+    }
+    let mode = mode_label(state);
+    let changed = state.pushed_mode.lock().replace(mode) != Some(mode);
+    let every = config::get().chat.status_push_secs.max(5) * 20;
+    if !changed && (mode == "idle" || !tick.is_multiple_of(every)) {
+        return;
+    }
+    let Ok((_, line)) = status(bot, state) else { return };
+    let names: Vec<String> = state.watchers.lock().iter().map(|(n, _)| n.clone()).collect();
+    for name in names {
+        say(state, format!("/msg {name} {line}"));
+    }
+}
+
+/// The mode, with fleeing and navigation trouble folded in so a change in either is noticed.
+fn mode_label(state: &State) -> &'static str {
+    if state.fleeing.load(SeqCst) {
+        return "flee";
+    }
+    match (state.mode().as_str(), state.nav()) {
+        (m, crate::state::NavStatus::Ok) => m,
+        (_, crate::state::NavStatus::Stuck) => "stuck",
+        (m, crate::state::NavStatus::Flying) => match m {
+            "build" => "build+fly",
+            "goto" => "goto+fly",
+            "follow" => "follow+fly",
+            other => other,
+        },
+    }
+}
+
+/// One line about what the bot is doing and how it's holding up: (for people, for the mod).
+pub fn status(bot: &Client, state: &State) -> eyre::Result<(String, String)> {
+    let mode = if state.fleeing.load(SeqCst) { "flee" } else { state.mode().as_str() };
+    let mut doing = state.activity.lock().clone();
+    if doing.is_empty() {
+        doing = match mode {
+            "flee" => "running from a mob".into(),
+            "follow" => format!("following {}", state.follow_target.lock().clone().unwrap_or_default()),
+            m => m.into(),
+        };
+    }
+    let (pos, health, food) = (bot.position()?, bot.health()?, bot.hunger()?.food);
+    let loot: i32 = combat::player_menu(bot)
+        .map(|m| m.slots()[9..=44].iter().filter(|i| !i.is_empty() && !is_kept(i)).map(|i| i.count()).sum())
+        .unwrap_or(0);
+    let gm = gamemode::name(bot);
+    let nav = state.nav().as_str();
+    let human = format!(
+        "{doing}, {health:.0}/20 health, {food}/20 food, at {:.0} {:.0} {:.0}, carrying {loot} items ({gm}{})",
+        pos.x,
+        pos.y,
+        pos.z,
+        if nav == "ok" { String::new() } else { format!(", {nav}") }
+    );
+    let machine = format!(
+        "@bc st {} mode={mode} gm={gm} nav={nav} hp={health:.0} food={food} pos={:.0},{:.0},{:.0} | {doing}, carrying {loot} items",
+        bot.username(),
+        pos.x,
+        pos.y,
+        pos.z
+    );
+    Ok((human, machine))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn long_messages_split_on_words() {
+        let text = "word ".repeat(100);
+        let pieces = split_message(text.trim(), 50);
+        assert!(pieces.iter().all(|p| p.chars().count() <= 50));
+        assert_eq!(pieces.join(" "), text.trim());
+    }
+
+    #[test]
+    fn whisper_prefix_is_repeated_on_every_piece() {
+        let state = State::default();
+        say(&state, format!("/msg Steve @bc msg {}", "x ".repeat(200)));
+        let outbox = state.outbox.lock();
+        assert!(outbox.len() >= 2);
+        assert!(outbox.iter().all(|l| l.starts_with("/msg Steve @bc msg ") && l.chars().count() <= 256));
+    }
+}

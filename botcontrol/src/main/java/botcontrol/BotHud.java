@@ -7,7 +7,7 @@ import net.minecraft.client.gui.GuiGraphicsExtractor;
 
 import java.util.List;
 
-/** The corner overlay (one row per bot) and the mod's own toasts. */
+/** The corner overlay (one row per bot, with a C badge for bots in creative mode) and the mod's own toasts. */
 final class BotHud {
 	private static final int WIDTH = 140, ROW = 18, MAX_ROWS = 6;
 	private static final int TOAST_W = 180, TOAST_H = 30;
@@ -34,9 +34,13 @@ final class BotHud {
 		for (int i = 0; i < shown; i++, rowY += ROW) {
 			Swarm.Bot bot = list.get(i);
 			Ui.dot(g, left, rowY + 2, Ui.status(bot));
-			String mode = bot.mode.isEmpty() ? "-" : bot.mode;
-			Ui.textRight(g, font, mode, right, rowY, Ui.MUTED);
-			g.text(font, Ui.fit(font, bot.name, right - left - 10 - font.width(mode) - 6), left + 8, rowY, Ui.TEXT, false);
+			// The overlay is narrow: no "flying" suffix here, only the card shows it.
+			String mode = bot.mode.isEmpty() ? "-" : bot.stuck() ? "stuck" : bot.mode;
+			Ui.textRight(g, font, mode, right, rowY, Ui.modeColor(bot));
+			int badge = bot.creative() ? Ui.tagWidth(font, "C") + 4 : 0;
+			String name = Ui.fit(font, bot.name, right - left - 10 - font.width(mode) - 6 - badge);
+			g.text(font, name, left + 8, rowY, Ui.TEXT, false);
+			if (badge > 0) Ui.tag(g, font, "C", left + 8 + font.width(name) + 3, rowY - 1, Ui.ACCENT);
 			if (bot.hp >= 0) Ui.bar(g, left + 8, rowY + 11, 28, 2, bot.hp / 20f, Ui.health(bot.hp));
 			if (bot.progress >= 0 && bot.busy()) Ui.bar(g, left + 42, rowY + 11, right - left - 42, 2, bot.progress, Ui.ACCENT);
 		}

@@ -23,6 +23,7 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -50,7 +51,13 @@ final class Swarm {
 
 	enum Kind { INFO, BOT, SUCCESS, WARN, ERROR }
 
-	record Entry(LocalTime time, @Nullable String bot, String text, Kind kind) {}
+	/** A log line; {@code count} is how many identical lines in a row it stands for. */
+	record Entry(LocalTime time, @Nullable String bot, String text, Kind kind, int count) {
+		/** The text with its repeat count, "stuck  x3". */
+		String display() {
+			return count > 1 ? text + "  x" + count : text;
+		}
+	}
 
 	record Toast(long start, @Nullable String bot, String text, Kind kind) {}
 
@@ -60,10 +67,14 @@ final class Swarm {
 	static final class Bot {
 		final String name;
 		String mode = "";
+		/** Game mode (survival, creative, ...) and navigation state (ok, stuck, flying); empty when the line has none. */
+		String gm = "", nav = "";
 		int hp = -1, food = -1;
 		String pos = "", activity = "";
 		/** Job progress from 0 to 1, or -1 when the status line has none. */
 		float progress = -1;
+		/** The progress as the status line wrote it ("12/400" or "30%"), or empty. */
+		String progressText = "";
 		long lastStatus;
 
 		Bot(String name) {
@@ -74,9 +85,21 @@ final class Swarm {
 			return !mode.isEmpty() && !mode.equals("idle");
 		}
 
+		boolean creative() {
+			return gm.equals("creative");
+		}
+
+		boolean stuck() {
+			return nav.equals("stuck");
+		}
+
+		boolean flying() {
+			return nav.equals("flying");
+		}
+
 		boolean inTrouble() {
 			String lower = activity.toLowerCase(Locale.ROOT);
-			return (hp >= 0 && hp <= 6) || mode.equals("flee") || TROUBLE.stream().anyMatch(lower::contains);
+			return (hp >= 0 && hp <= 6) || mode.equals("flee") || stuck() || TROUBLE.stream().anyMatch(lower::contains);
 		}
 	}
 
@@ -353,7 +376,7 @@ final class Swarm {
 	// ---- log ----
 
 	static void log(@Nullable String bot, String text, Kind kind) {
-		log.addLast(new Entry(LocalTime.now(), bot, text, kind));
+		log.addLast(new Entry(LocalTime.now(), bot, text, kind, 1));
 		while (log.size() > LOG_SIZE) log.removeFirst();
 	}
 
@@ -420,11 +443,17 @@ final class Swarm {
 		return false;
 	}
 
-	/** A bot's plain chat line, such as its public answer to a {@code !command}. */
-	private static void botSaid(String bot, String text) {
-		log(bot, text, Kind.BOT);
+	/** A bot's plain chat line or {@code msg} reply. The same line again right after it only bumps that entry's count. */
+	private static void botSaid(@Nullable String bot, String text) {
+		Entry last = log.peekLast();
+		if (last != null && last.kind() == Kind.BOT && Objects.equals(last.bot(), bot) && last.text().equals(text)) {
+			log.removeLast();
+			log.addLast(new Entry(LocalTime.now(), bot, text, Kind.BOT, last.count() + 1));
+		} else {
+			log(bot, text, Kind.BOT);
+		}
 		Kind kind = classify(text);
-		if (kind != null) toast(bot, text, kind);
+		if (kind != null && toasts.stream().noneMatch(t -> Objects.equals(t.bot(), bot) && t.text().equals(text))) toast(bot, text, kind);
 	}
 
 	/** True for our own whisper echoed by a plugin: "[me -> Bot1] ...", "You whisper to Bot1: ...", "To Bot1: ...". */
@@ -522,12 +551,17 @@ final class Swarm {
 			saveBots();
 			version++;
 		}
+		// gm and nav are optional, and older bots send neither: a line without them clears them.
+		bot.gm = "";
+		bot.nav = "";
 		for (int i = 1; i < words.length; i++) {
 			int eq = words[i].indexOf('=');
 			if (eq <= 0) continue;
 			String value = words[i].substring(eq + 1);
 			switch (words[i].substring(0, eq)) {
 				case "mode" -> bot.mode = value;
+				case "gm" -> bot.gm = value.toLowerCase(Locale.ROOT);
+				case "nav" -> bot.nav = value.toLowerCase(Locale.ROOT);
 				case "hp" -> bot.hp = parseInt(value);
 				case "food" -> bot.food = parseInt(value);
 				case "pos" -> bot.pos = value.replace(",", ", ");
@@ -535,24 +569,32 @@ final class Swarm {
 			}
 		}
 		bot.activity = activity;
-		bot.progress = progress(activity);
+		progress(bot, activity);
 		bot.lastStatus = System.currentTimeMillis();
 	}
 
-	/** The first "N/M" in a status text as a fraction, else the first "N%", else -1. */
-	static float progress(String text) {
+	/** The first "N/M" in a status text as a fraction, else the first "N%", else -1 and no text. */
+	private static void progress(Bot bot, String text) {
+		bot.progress = -1;
+		bot.progressText = "";
 		Matcher m = PROGRESS.matcher(text);
 		if (m.find()) {
 			try {
 				double total = Double.parseDouble(m.group(2));
-				if (total > 0) return (float) Math.clamp(Double.parseDouble(m.group(1)) / total, 0, 1);
+				if (total > 0) {
+					bot.progress = (float) Math.clamp(Double.parseDouble(m.group(1)) / total, 0, 1);
+					bot.progressText = m.group(1) + "/" + m.group(2);
+					return;
+				}
 			} catch (NumberFormatException ignored) {
 				// too many digits; fall through
 			}
 		}
 		m = PERCENT.matcher(text);
-		if (m.find()) return (float) Math.clamp(Double.parseDouble(m.group(1)) / 100, 0, 1);
-		return -1;
+		if (m.find()) {
+			bot.progress = (float) Math.clamp(Double.parseDouble(m.group(1)) / 100, 0, 1);
+			bot.progressText = m.group(1) + "%";
+		}
 	}
 
 	private static int parseInt(String value) {

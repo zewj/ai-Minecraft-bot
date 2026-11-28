@@ -12,13 +12,21 @@ use azalea::{
     BlockPos,
     block::BlockState,
     block::BlockStates,
-    pathfinder::goals::{BlockPosGoal, Goal, ReachBlockPosGoal, XZGoal},
     physics::collision::BlockWithShape,
     prelude::*,
     registry::{builtin::BlockKind, tags::blocks::LOGS, tags::items::PICKAXES},
 };
 
-use crate::{Mode, State, SwarmState, combat, commands::{ReplyTo, current}, eat_if_needed, goto_within, say, supply};
+use crate::{
+    combat,
+    commands::ReplyTo,
+    gamemode,
+    nav::{self, Opts, Outcome, Target},
+    outbox::say,
+    state::{State, SwarmState},
+    supply,
+    survival::eat_if_needed,
+};
 
 pub struct Targets {
     pub label: String,
@@ -131,43 +139,50 @@ fn pickaxe_tier(bot: &Client) -> Option<u8> {
 const TIER_NAMES: [&str; 4] = ["any", "stone", "iron", "diamond"];
 
 pub async fn run(bot: Client, state: State, job: u64, targets: Arc<Targets>, quota: Arc<Quota>, reply: Option<ReplyTo>) {
-    let current = || current(&state, job);
-    let tell = |msg: &str| match &reply {
-        Some(r) => r.send(&state, msg),
-        None => {}
+    let keep_going = || state.current(job);
+    let tell = |msg: &str| {
+        if let Some(r) = &reply {
+            r.send(&state, msg)
+        }
     };
     let swarm = bot.resource::<SwarmState>();
     let mut skip = HashSet::new();
     let mut kinds = targets.kinds.clone();
     let mut explored = 0;
     let mut finished_msg = None;
-    loop {
+    let online = loop {
         while state.fleeing.load(SeqCst) {
             bot.wait_ticks(10).await;
         }
         if state.job.load(SeqCst) != job {
-            break;
+            break true;
+        }
+        if bot.position().is_err() {
+            break false;
         }
         if quota.done() {
             finished_msg = Some(format!("Done mining {} ({}).", targets.label, quota.progress()));
-            break;
+            break true;
         }
         *state.activity.lock() = format!("mining {} {}", targets.label, quota.progress());
-        eat_if_needed(bot.clone(), state.clone()).await;
-        crate::combat::manage_gear(&bot, &state);
-        if !current() {
+        // Creative players don't get hungry, don't need tools, and get no drops to carry.
+        let creative = gamemode::creative(&bot);
+        if !creative {
+            eat_if_needed(bot.clone(), state.clone()).await;
+            combat::manage_gear(&bot, &state);
+        }
+        if !keep_going() {
             continue;
         }
-        if inventory_full(&bot) {
-            if !supply::deposit(&bot, &current).await {
+        if !creative && inventory_full(&bot) {
+            if !supply::deposit(&bot, &state, &keep_going).await {
                 finished_msg = Some("My inventory is full and there's no supply chest with room. Send give, or add one with supply add x y z.".into());
-                break;
+                break true;
             }
             continue;
         }
-
         // Drop kinds this bot can't harvest, and say so once.
-        let tier = pickaxe_tier(&bot);
+        let tier = if creative { Some(3) } else { pickaxe_tier(&bot) };
         let unharvestable: Vec<BlockKind> =
             kinds.iter().copied().filter(|k| needed_tier(*k).is_some_and(|need| tier.is_none_or(|t| t < need))).collect();
         for k in &unharvestable {
@@ -177,48 +192,47 @@ pub async fn run(bot: Client, state: State, job: u64, targets: Arc<Targets>, quo
             tell(&format!("I need {what} to mine {}.", k.to_str().trim_start_matches("minecraft:")));
         }
         if kinds.is_empty() {
-            break;
+            break true;
         }
 
-        let Ok(next) = next_block(&bot, &swarm, &kinds, &skip) else { break };
+        let Ok(next) = next_block(&bot, &swarm, &kinds, &skip) else { break false };
         let Some(block) = next else {
             // Nothing loaded nearby: wander out in a straight line to load new chunks, like
             // Baritone's mine does, a few times before giving up.
             if explored >= 6 {
                 finished_msg = Some(format!("I can't find any more {} around here ({}).", targets.label, quota.progress()));
-                break;
+                break true;
             }
             explored += 1;
             if let Ok(pos) = bot.position() {
                 let angle = (explored as f64) * 2.4 + (bot.username().len() as f64);
                 let (x, z) = (pos.x + angle.cos() * 64., pos.z + angle.sin() * 64.);
                 *state.activity.lock() = format!("looking for {} {}", targets.label, quota.progress());
-                goto_within(&bot, XZGoal { x: x as i32, z: z as i32 }, 60, &current).await;
+                nav::go(&bot, &state, Target::XZ(x as i32, z as i32), Opts::job(60), &keep_going).await;
             }
             continue;
         };
         explored = 0;
-        let mined = mine_one(&bot, block, &current).await;
+        let mined = mine_one(&bot, &state, block, creative, &keep_going).await;
         swarm.claimed.lock().remove(&block);
         if mined {
             quota.mined.fetch_add(1, SeqCst);
             if let Some(r) = &quota.remaining {
                 r.fetch_sub(1, SeqCst);
             }
-        } else if current() {
+        } else if keep_going() {
             skip.insert(block);
         }
-    }
-    if state.job.load(SeqCst) == job {
-        *state.mode.lock() = Mode::Idle;
-        state.activity.lock().clear();
-        if let Some(msg) = finished_msg {
-            match &reply {
-                Some(r) => r.send(&state, &msg),
-                None => say(&state, msg),
-            }
+    };
+    if state.job.load(SeqCst) == job
+        && let Some(msg) = finished_msg
+    {
+        match &reply {
+            Some(r) => r.send(&state, &msg),
+            None => say(&state, msg),
         }
     }
+    state.end_job(job, online);
 }
 
 fn inventory_full(bot: &Client) -> bool {
@@ -227,21 +241,18 @@ fn inventory_full(bot: &Client) -> bool {
 }
 
 /// Walk (digging if needed) to a block, mine it and pick up the drop. False if unreachable.
-async fn mine_one(bot: &Client, block: BlockPos, current: &impl Fn() -> bool) -> bool {
-    let Ok(world) = bot.world() else { return false };
-    let chunks = world.read().chunks.clone();
-    goto_within(bot, ReachBlockPosGoal::new(block, chunks.clone()), 40, current).await;
-    let reached = bot.position().is_ok_and(|p| ReachBlockPosGoal::new(block, chunks).success(p.into()));
-    if !reached || !current() {
+async fn mine_one(bot: &Client, state: &State, block: BlockPos, creative: bool, keep_going: &impl Fn() -> bool) -> bool {
+    if nav::go(bot, state, Target::Reach(block), Opts::job(40), keep_going).await != Outcome::Arrived || !keep_going() {
         return false;
     }
     bot.look_at(block.center());
     let _ = bot.mine_with_auto_tool(block).await;
     let gone = bot.world().is_ok_and(|w| w.read().get_block_state(block).is_some_and(|s| s.is_collision_shape_empty()));
-    if gone && current() {
+    if gone && !creative && keep_going() {
         // Step into the hole (or under it, for logs up a tree) so the drop gets picked up.
-        if !goto_within(bot, BlockPosGoal(block), 4, current).await {
-            goto_within(bot, XZGoal { x: block.x, z: block.z }, 3, current).await;
+        let quick = Opts { timeout: std::time::Duration::from_secs(4), ..Opts::job(4) };
+        if nav::go(bot, state, Target::Block(block), quick, keep_going).await != Outcome::Arrived {
+            nav::go(bot, state, Target::XZ(block.x, block.z), quick, keep_going).await;
         }
     }
     gone

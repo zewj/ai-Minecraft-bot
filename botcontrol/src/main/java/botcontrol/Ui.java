@@ -89,4 +89,43 @@ final class Ui {
 		int a = Math.round(((color >>> 24) & 0xFF) * Math.clamp(alpha, 0f, 1f));
 		return (a << 24) | (color & 0xFFFFFF);
 	}
+
+	/** The mode as the cards show it: "stuck" when stuck, else the mode, with "flying" after it when flying. */
+	static String mode(Swarm.Bot bot) {
+		if (bot.mode.isEmpty()) return "";
+		if (bot.stuck()) return "stuck";
+		return bot.flying() ? bot.mode + " \u00b7 flying" : bot.mode;
+	}
+
+	static int modeColor(Swarm.Bot bot) {
+		return bot.stuck() ? BAD : MUTED;
+	}
+
+	private static final float TAG_SCALE = 0.75f;
+	static final int TAG_H = 10;
+
+	static int tagWidth(Font font, String text) {
+		return (int) Math.ceil(font.width(text) * TAG_SCALE) + 6;
+	}
+
+	/** A small outlined badge, such as CREATIVE, with its text at three quarters size. */
+	static void tag(GuiGraphicsExtractor g, Font font, String text, int x, int y, int color) {
+		g.outline(x, y, tagWidth(font, text), TAG_H, color);
+		g.pose().pushMatrix();
+		g.pose().translate(x + 3, y + 2);
+		g.pose().scale(TAG_SCALE, TAG_SCALE);
+		g.text(font, text, 0, 0, color, false);
+		g.pose().popMatrix();
+	}
+
+	/** The text color of a log line. */
+	static int color(Swarm.Kind kind) {
+		return switch (kind) {
+			case ERROR -> BAD;
+			case WARN -> BUSY;
+			case SUCCESS -> OK;
+			case INFO -> MUTED;
+			case BOT -> TEXT;
+		};
+	}
 }

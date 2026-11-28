@@ -14,7 +14,10 @@ use azalea::{
             Aggressive, Warden, ZombifiedPiglin, Skeleton, Stray, Bogged, Parched, Pillager, Witch, Blaze, Breeze, Ghast,
         },
     },
-    pathfinder::{PathfinderOpts, goals::Goal},
+    pathfinder::{
+        PathfinderOpts,
+        goals::{Goal, RadiusGoal},
+    },
     prelude::*,
     protocol::{
         packets::game::{
@@ -36,7 +39,7 @@ use azalea::{
     },
 };
 
-use crate::{State, clear_path, say};
+use crate::{nav::clear_path, outbox::say, state::State};
 
 /// Mobs worth fighting. Endermen, piglins and zombified piglins are left alone: hitting one
 /// angers it (or its whole group). Creaking can't be hurt by hits and a Warden can't be beaten.
@@ -79,7 +82,9 @@ type Ranged = (
 
 /// Skeletons shoot from about 16 blocks.
 const RANGED_RANGE: f64 = 16.;
-const FLEE_BELOW_HEALTH: f32 = 8.;
+fn flee_below_health() -> f32 {
+    crate::config::get().combat.flee_below_health
+}
 const CREEPER_PANIC_RANGE: f64 = 6.;
 const DANGER_RANGE: f64 = 10.;
 /// A flee keeps going while a hostile is this close and the bot is still on the move.
@@ -89,6 +94,11 @@ const SHIELD_RANGE: f64 = 5.;
 
 /// Runs every tick.
 pub fn survive(bot: &Client, state: &State, tick: u64) -> eyre::Result<()> {
+    // Creative players can't be hurt by mobs, and a flying bot would only fight its route.
+    if crate::gamemode::creative(bot) || crate::fly::is_flying(bot) {
+        state.fleeing.store(false, SeqCst);
+        return Ok(());
+    }
     let me = bot.position()?;
     let health = bot.health()?;
     if health <= 0. {
@@ -103,7 +113,7 @@ pub fn survive(bot: &Client, state: &State, tick: u64) -> eyre::Result<()> {
     let ranged_within =
         |range: f64| bot.nearest_entity_by::<&Position, Ranged>(move |p: &Position| me.distance_to(**p) < range);
     let equipped = well_equipped(bot);
-    let hurt = health <= FLEE_BELOW_HEALTH;
+    let hurt = health <= flee_below_health();
     let is_creeper = creeper.is_some();
     let (danger, reason) = match creeper {
         Some(c) => (Some(c), "Creeper! Backing off."),
@@ -142,10 +152,9 @@ pub fn survive(bot: &Client, state: &State, tick: u64) -> eyre::Result<()> {
             && (hostile_within(SAFE_RANGE)?.is_some() || ranged_within(RANGED_RANGE + 6.)?.is_some()))
     {
         state.fleeing.store(false, SeqCst);
-        // Pick the come/goto trip back up if the escape interrupted one.
-        match state.trip.lock().clone() {
-            Some(trip) => crate::start_trip(bot, state, &trip),
-            None => clear_path(bot),
+        // A job picks its own route back up; an idle bot just stops running.
+        if state.mode() == crate::state::Mode::Idle {
+            clear_path(bot);
         }
     }
 
@@ -179,6 +188,8 @@ pub fn survive(bot: &Client, state: &State, tick: u64) -> eyre::Result<()> {
         }
         return Ok(());
     };
+    // Let the other bots know there's a fight here.
+    bot.resource::<crate::state::SwarmState>().under_attack.lock().insert(bot.username(), (me, std::time::Instant::now()));
     let in_reach = enemy.position().is_ok_and(|p| me.distance_to(p) < REACH);
     if !in_reach {
         // Start the next crit attempt fresh, not with jumps left over from an earlier fight.
@@ -208,6 +219,37 @@ pub fn survive(bot: &Client, state: &State, tick: u64) -> eyre::Result<()> {
     state.crit_jumps.store(0, SeqCst);
     enemy.attack();
     Ok(())
+}
+
+/// An idle, armed bot goes to help another bot that's fighting nearby; once there, `survive`
+/// takes on the mobs. Runs every couple of seconds.
+pub fn help_allies(bot: &Client) {
+    let cfg = &crate::config::get().combat;
+    if !cfg.help_allies || crate::gamemode::creative(bot) || !well_equipped(bot) || bot.is_executing_path() {
+        return;
+    }
+    let (Ok(me), Ok(health)) = (bot.position(), bot.health()) else { return };
+    if health <= flee_below_health() + 4. {
+        return;
+    }
+    let swarm = bot.resource::<crate::state::SwarmState>();
+    let name = bot.username();
+    let fight = {
+        let mut attacks = swarm.under_attack.lock();
+        attacks.retain(|_, (_, at)| at.elapsed() < std::time::Duration::from_secs(5));
+        attacks
+            .iter()
+            .filter(|(who, (pos, _))| !who.eq_ignore_ascii_case(&name) && pos.distance_to(me) < cfg.help_radius && pos.distance_to(me) > 4.)
+            .map(|(_, (pos, _))| *pos)
+            .min_by(|a, b| a.distance_to(me).total_cmp(&b.distance_to(me)))
+    };
+    if let Some(pos) = fight {
+        tracing::info!(bot = %name, "going to help a bot in a fight");
+        bot.start_goto_with_opts(
+            RadiusGoal::new(pos, 3.),
+            PathfinderOpts::new().allow_mining(false).retry_on_no_path(false).successors_fn(crate::pathing::bot_moves),
+        );
+    }
 }
 
 /// Jump, then hit on the way down: vanilla counts hits while falling as critical.
@@ -475,7 +517,7 @@ fn tools_to_hotbar(bot: &Client) -> bool {
             .clone()
             .find(|&i| tag.contains(&slots[i].kind()))
             .or_else(|| hotbar.clone().find(|&i| slots[i].is_empty()))
-            .or_else(|| hotbar.clone().rev().find(|&i| !crate::is_kept(&slots[i])));
+            .or_else(|| hotbar.clone().rev().find(|&i| !crate::survival::is_kept(&slots[i])));
         let Some(target) = target else { return false };
         return swap_slots(bot, stored, target);
     }

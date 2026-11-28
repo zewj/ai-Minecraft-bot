@@ -9,6 +9,8 @@
 botswarm/target/
 botswarm/accounts.txt
 botswarm/authorized.txt
+botswarm/botswarm.toml
+botswarm/jobs.txt
 botswarm/supply.txt
 botswarm/placement_rules.txt
 botswarm/schematics/

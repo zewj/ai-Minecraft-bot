@@ -11,11 +11,14 @@ use std::{
 use azalea::{BlockPos, Vec3, client_chat::ChatPacket, prelude::*};
 
 use crate::{
-    Mode, SCHEMATICS, State, SwarmState, Trip, TripGoal,
+    SCHEMATICS,
     auth::{Role, valid_player_name},
-    build, find_player, mine, say,
+    build, farm, gamemode, jobs, mine,
+    nav::{self, Opts, Target, find_player, stop},
+    outbox::{self, add_watcher, say},
     schematic::{self, Mirror, Transform},
-    start_trip, stop,
+    state::{CreativeOverride, Mode, SavedOrder, State, SwarmState},
+    survival,
     upload::{self, Answer},
 };
 
@@ -55,6 +58,12 @@ impl ReplyTo {
 pub struct SharedJobs {
     builds: HashMap<String, Arc<build::Build>>,
     quotas: HashMap<String, (Arc<mine::Quota>, Instant)>,
+}
+
+impl SharedJobs {
+    pub fn builds(&self) -> impl Iterator<Item = &Arc<build::Build>> {
+        self.builds.values()
+    }
 }
 
 pub fn bots_line(swarm: &SwarmState, role: Role) -> String {
@@ -101,12 +110,34 @@ pub fn on_chat(bot: &Client, state: &State, chat: &ChatPacket) {
     };
     let reply = ReplyTo { name: sender.clone(), whisper, machine };
     if machine {
-        crate::add_watcher(state, &sender);
+        add_watcher(state, &sender);
+    }
+    // Uploads are noisy; everything else is worth a log line.
+    if !command.starts_with("uc ") {
+        tracing::info!(bot = %bot.username(), %sender, "order: {command}");
     }
     let order = Order { bot, state, swarm: &swarm, reply, role, group: !whisper, sender };
     if let Err(e) = order.run(command) {
         order.reply.send(state, &format!("Error: {e}"));
     }
+}
+
+/// Run a remembered order again (after a reconnect).
+pub fn replay(bot: &Client, state: &State, saved: SavedOrder) {
+    let swarm = bot.resource::<SwarmState>();
+    let sender = saved.reply.name.clone();
+    let order = Order { bot, state, swarm: &swarm, reply: saved.reply, role: saved.role, group: false, sender };
+    if let Err(e) = order.run(&saved.command) {
+        tracing::warn!(bot = %bot.username(), "couldn't resume `{}`: {e}", saved.command);
+    }
+}
+
+/// Run a saved build command on behalf of whoever started it.
+pub fn replay_as(bot: &Client, state: &State, who: &str, command: &str) {
+    let swarm = bot.resource::<SwarmState>();
+    let role = swarm.auth.lock().role(who).unwrap_or(Role::User);
+    let reply = ReplyTo { name: who.to_string(), whisper: true, machine: false };
+    replay(bot, state, SavedOrder { command: command.to_string(), reply, role });
 }
 
 struct Order<'a> {
@@ -121,8 +152,8 @@ struct Order<'a> {
 }
 
 const HELP: &str = "Commands: status stop come [x y z] | follow [player] | goto x y z / x z / y | mine <blocks|alias> [count] | chop | \
-    give [player] | build <file> [x y z] [rot=90] [mirror=lr|fb] | clear x1 y1 z1 x2 y2 z2 | supply add|remove x y z, list, clear | \
-    materials <file> | schematics | bots | auth/unauth <player> | authlist";
+    farm [radius] | give [player] | build <file> [x y z] [rot=90] [mirror=lr|fb] | clear x1 y1 z1 x2 y2 z2 | resume | buildinfo | \
+    supply add|remove x y z, list, clear | creative auto|on|off | materials <file> | schematics | bots | auth/unauth <player> | authlist";
 
 impl Order<'_> {
     fn is_leader(&self) -> bool {
@@ -131,7 +162,7 @@ impl Order<'_> {
 
     /// Acknowledge a job: every bot when whispered, only the leader for a group order.
     fn ack(&self, text: &str) {
-        if !self.group || self.is_leader() {
+        if self.once() {
             let text = if self.group && self.swarm.bots.len() > 1 {
                 format!("{text} ({} bots)", self.swarm.bots.len())
             } else {
@@ -146,8 +177,21 @@ impl Order<'_> {
         !self.group || self.is_leader()
     }
 
+    /// Who hears about a job's progress: the sender, through one bot only for group orders.
+    fn job_reply(&self) -> Option<ReplyTo> {
+        self.once().then(|| self.reply.clone())
+    }
+
     fn sender_pos(&self) -> Option<Vec3> {
         find_player(self.bot, &self.sender).and_then(|p| p.position().ok())
+    }
+
+    /// Cancel the current job and start a new one, remembered so a reconnect can resume it.
+    fn new_job(&self, command: &str, mode: Mode) -> u64 {
+        let job = stop(self.bot, self.state);
+        *self.state.mode.lock() = mode;
+        *self.state.order.lock() = Some(SavedOrder { command: command.to_string(), reply: self.reply.clone(), role: self.role });
+        job
     }
 
     fn run(&self, command: &str) -> eyre::Result<()> {
@@ -161,11 +205,12 @@ impl Order<'_> {
                 say(state, format!("/msg {} {}", self.sender, bots_line(self.swarm, self.role)));
             }
             "status" => {
-                let (human, machine) = crate::status(bot, state)?;
+                let (human, machine) = outbox::status(bot, state)?;
                 self.reply.send_either(state, &machine, &human);
             }
             "stop" => {
                 stop(bot, state);
+                crate::fly::land(bot);
                 self.ack("Stopped.");
             }
             "come" => {
@@ -175,16 +220,22 @@ impl Order<'_> {
                     // Bots only see players within view distance; far away, send coordinates.
                     None => self.sender_pos().ok_or_else(|| eyre::eyre!("I can't see you. Send your coordinates: come x y z"))?,
                 };
-                self.trip(TripGoal::Near(target), false, "On my way.");
+                // Remember the coordinates, not "to me", so a reconnect goes to the same place.
+                let command = format!("come {} {} {}", target.x.floor(), target.y.floor(), target.z.floor());
+                let job = self.new_job(&command, Mode::Goto);
+                self.ack("On my way.");
+                tokio::spawn(nav::trip(bot.clone(), state.clone(), job, Target::Near(target, 2.), Opts::walk(0), self.job_reply()));
             }
             "goto" => {
-                let goal = match parse_coords(&args)? {
-                    Some(Coords::Xyz(x, y, z)) => TripGoal::Block(BlockPos::new(x, y, z)),
-                    Some(Coords::Xz(x, z)) => TripGoal::XZ(x, z),
-                    Some(Coords::Y(y)) => TripGoal::Y(y),
+                let target = match parse_coords(&args)? {
+                    Some(Coords::Xyz(x, y, z)) => Target::Block(BlockPos::new(x, y, z)),
+                    Some(Coords::Xz(x, z)) => Target::XZ(x, z),
+                    Some(Coords::Y(y)) => Target::Y(y),
                     None => eyre::bail!("goto x y z, goto x z, or goto y"),
                 };
-                self.trip(goal, true, "Going there.");
+                let job = self.new_job(command, Mode::Goto);
+                self.ack("Going there.");
+                tokio::spawn(nav::trip(bot.clone(), state.clone(), job, target, Opts::job(0), self.job_reply()));
             }
             "follow" => {
                 let target = args.first().map_or(self.sender.as_str(), |s| s);
@@ -194,22 +245,37 @@ impl Order<'_> {
                 if find_player(bot, target).is_none() {
                     eyre::bail!("I can't see {target}");
                 }
-                stop(bot, state);
+                let job = self.new_job(&format!("follow {target}"), Mode::Follow);
                 *state.follow_target.lock() = Some(target.to_string());
-                *state.mode.lock() = Mode::Follow;
                 self.ack(&format!("Following {target}."));
+                tokio::spawn(nav::follow(bot.clone(), state.clone(), job));
             }
-            "chop" => self.mine("logs", None)?,
+            "chop" => self.mine("chop", "logs", None)?,
             "mine" => {
                 let Some(targets) = args.first() else { eyre::bail!("mine <blocks or alias> [count], e.g. mine diamonds 10") };
                 let count = args.get(1).map(|c| c.parse::<u32>()).transpose().map_err(|_| eyre::eyre!("count must be a number"))?;
-                self.mine(targets, count)?;
+                self.mine(command, targets, count)?;
+            }
+            "farm" => {
+                let radius = args.first().map(|r| r.parse::<i32>()).transpose().map_err(|_| eyre::eyre!("farm [radius]"))?.unwrap_or(16);
+                if !(1..=48).contains(&radius) {
+                    eyre::bail!("the radius must be 1 to 48");
+                }
+                // "farm r x y z" is how a resumed farm job remembers its spot.
+                let center = match parse_coords(args.get(1..).unwrap_or(&[]))? {
+                    Some(Coords::Xyz(x, y, z)) => Vec3::new(x as f64, y as f64, z as f64),
+                    _ => self.sender_pos().or_else(|| bot.position().ok()).ok_or_else(|| eyre::eyre!("I don't know where I am"))?,
+                };
+                let command = format!("farm {radius} {:.0} {:.0} {:.0}", center.x, center.y, center.z);
+                let job = self.new_job(&command, Mode::Farm);
+                self.ack(&format!("Farming within {radius} blocks."));
+                tokio::spawn(farm::run(bot.clone(), state.clone(), job, center, radius, self.job_reply()));
             }
             "give" => {
                 let to = args.first().map_or(self.sender.clone(), |s| s.to_string());
-                let job = stop(bot, state);
+                let job = self.new_job(&format!("give {to}"), Mode::Give);
                 self.ack(&format!("Bringing {to} what I've got."));
-                tokio::spawn(crate::give_items(bot.clone(), state.clone(), job, to, self.reply.clone()));
+                tokio::spawn(survival::give_items(bot.clone(), state.clone(), job, to, self.reply.clone()));
             }
             "build" => self.build(&args)?,
             "clear" => {
@@ -220,9 +286,54 @@ impl Order<'_> {
                 if volume > 2_000_000 {
                     eyre::bail!("that box is {volume} blocks; keep it under 2 million");
                 }
-                let key = format!("clear {a:?} {b:?}");
-                let job = self.shared_build(&key, || Ok(build::Build::clear_box(a, b)))?;
-                self.start_build(job, &format!("Clearing {volume} blocks."));
+                let key = format!("clear {x1} {y1} {z1} {x2} {y2} {z2}");
+                let job = self.shared_build(&key, || Ok(build::Build::clear_box(key.clone(), a, b)))?;
+                self.start_build(&key, job, &format!("Clearing {volume} blocks."));
+            }
+            "resume" if args.first() == Some(&"clear") => {
+                if self.once() {
+                    for (_, command) in jobs::saved() {
+                        jobs::forget(&command);
+                    }
+                    self.reply.send(state, "Forgot all saved builds.");
+                }
+            }
+            "resume" => {
+                let saved = jobs::saved();
+                if saved.is_empty() {
+                    if self.once() {
+                        self.reply.send(state, "No saved builds to resume.");
+                    }
+                } else {
+                    stop(bot, state);
+                    jobs::resume_saved(bot, state);
+                    self.ack(&format!("Resuming {} saved build{}.", saved.len(), if saved.len() == 1 { "" } else { "s" }));
+                }
+            }
+            "buildinfo" if self.once() => {
+                let builds: Vec<Arc<build::Build>> = self.swarm.shared.lock().builds().cloned().collect();
+                if builds.is_empty() {
+                    self.reply.send(state, "No build running.");
+                }
+                for b in builds {
+                    for line in b.report() {
+                        self.reply.send(state, &line);
+                    }
+                }
+            }
+            "creative" => {
+                let value = match args.first().map(|s| s.to_ascii_lowercase()).as_deref() {
+                    Some("auto") => CreativeOverride::Auto,
+                    Some("on") => CreativeOverride::On,
+                    Some("off") => CreativeOverride::Off,
+                    None => self.swarm.creative_override(),
+                    _ => eyre::bail!("creative auto|on|off"),
+                };
+                self.swarm.creative.store(value as u8, SeqCst);
+                if self.once() {
+                    let now = if gamemode::creative(bot) { "creative" } else { "survival" };
+                    self.reply.send(state, &format!("Creative mode: {value:?} (I'm using {now} behaviour; the server says {}).", gamemode::name(bot)));
+                }
             }
             "supply" => self.supply(&args)?,
             "materials" if self.once() => {
@@ -298,18 +409,7 @@ impl Order<'_> {
         say(self.state, format!("/msg {} {line}", self.sender));
     }
 
-    fn trip(&self, goal: TripGoal, dig: bool, ack: &str) {
-        stop(self.bot, self.state);
-        let trip = Trip { goal, dig, reply: (!self.group || self.is_leader()).then(|| self.reply.clone()) };
-        start_trip(self.bot, self.state, &trip);
-        *self.state.trip.lock() = Some(trip);
-        if dig {
-            *self.state.mode.lock() = Mode::Goto;
-        }
-        self.ack(ack);
-    }
-
-    fn mine(&self, targets: &str, count: Option<u32>) -> eyre::Result<()> {
+    fn mine(&self, command: &str, targets: &str, count: Option<u32>) -> eyre::Result<()> {
         let targets = Arc::new(mine::Targets::parse(targets).map_err(|e| eyre::eyre!(e))?);
         // Every bot that gets the same order within a few seconds shares one count.
         let key = format!("{} {count:?}", targets.label);
@@ -325,15 +425,13 @@ impl Order<'_> {
                 }
             }
         };
-        let job = stop(self.bot, self.state);
-        *self.state.mode.lock() = Mode::Mine;
+        let job = self.new_job(command, Mode::Mine);
         let what = match count {
             Some(n) => format!("Mining {n} {}.", targets.label),
             None => format!("Mining {}.", targets.label),
         };
         self.ack(&what);
-        let reply = (!self.group || self.is_leader()).then(|| self.reply.clone());
-        tokio::spawn(mine::run(self.bot.clone(), self.state.clone(), job, targets, quota, reply));
+        tokio::spawn(mine::run(self.bot.clone(), self.state.clone(), job, targets, quota, self.job_reply()));
         Ok(())
     }
 
@@ -374,16 +472,28 @@ impl Order<'_> {
         if !Path::new(&path).exists() {
             eyre::bail!("there's no {name}.litematic; upload it with the mod or copy it into the schematics folder");
         }
-        let key = format!("{name} {origin:?} {transform:?}");
+        // The same canonical command from every bot (and from `resume`) means one shared build.
+        let mirror = match transform.mirror {
+            Mirror::None => "none",
+            Mirror::LeftRight => "lr",
+            Mirror::FrontBack => "fb",
+        };
+        let key = format!(
+            "build {name} {} {} {} rot={} mirror={mirror}",
+            origin.x,
+            origin.y,
+            origin.z,
+            transform.quarter_turns as u32 * 90
+        );
         let job = self.shared_build(&key, || {
             let (plan, unknown) = schematic::load_plan(&path, origin, transform)?;
             if !unknown.is_empty() {
                 self.reply.send(self.state, &format!("Skipping blocks this version doesn't know: {}", unknown.join(", ")));
             }
-            Ok(build::Build::new(name.to_string(), plan))
+            Ok(build::Build::new(name.to_string(), key.clone(), plan))
         })?;
         let total = job.total();
-        self.start_build(job, &format!("Building {name} at {} {} {} ({total} blocks to check).", origin.x, origin.y, origin.z));
+        self.start_build(&key, job, &format!("Building {name} at {} {} {} ({total} blocks to check).", origin.x, origin.y, origin.z));
         Ok(())
     }
 
@@ -399,12 +509,11 @@ impl Order<'_> {
         Ok(b)
     }
 
-    fn start_build(&self, job_data: Arc<build::Build>, ack: &str) {
-        let job = stop(self.bot, self.state);
-        *self.state.mode.lock() = Mode::Build;
+    fn start_build(&self, key: &str, job_data: Arc<build::Build>, ack: &str) {
+        let job = self.new_job(key, Mode::Build);
+        jobs::save(&self.sender, key);
         self.ack(ack);
-        let reply = (!self.group || self.is_leader()).then(|| self.reply.clone());
-        tokio::spawn(build::run(self.bot.clone(), self.state.clone(), job, job_data, reply));
+        tokio::spawn(build::run(self.bot.clone(), self.state.clone(), job, job_data, self.job_reply()));
     }
 
     fn supply(&self, args: &[&str]) -> eyre::Result<()> {
@@ -487,17 +596,12 @@ fn show_materials(name: &str) -> eyre::Result<String> {
     }
     let materials = schematic::load_materials(&format!("{SCHEMATICS}/{name}.litematic"))?;
     let list: String = materials.iter().map(|(item, n)| format!("{n:>6}  {}\n", item.trim_start_matches("minecraft:"))).collect();
-    println!("Material list for {name}:\n{list}");
+    tracing::info!("material list for {name}:\n{list}");
     let list_file = format!("{SCHEMATICS}/{name}.materials.txt");
     std::fs::write(&list_file, &list)?;
     let total: u32 = materials.iter().map(|(_, n)| n).sum();
     let top: Vec<String> = materials.iter().take(6).map(|(item, n)| format!("{n} {}", item.trim_start_matches("minecraft:"))).collect();
     Ok(format!("{name}: {total} items, {} kinds. Most: {}. Full list in {list_file}", materials.len(), top.join(", ")))
-}
-
-/// The job counter, for jobs that check whether they've been replaced.
-pub fn current(state: &State, job: u64) -> bool {
-    state.job.load(SeqCst) == job && !state.fleeing.load(SeqCst)
 }
 
 #[cfg(test)]

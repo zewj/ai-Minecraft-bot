@@ -2,7 +2,7 @@
 
 A team of Minecraft 26.3 bots you command like Baritone, plus a Fabric mod to control them from inside the game.
 
-- **[botswarm/](botswarm/)**: the bots, written in Rust on [azalea](https://github.com/azalea-rs/azalea). They go anywhere (digging, pillaring, bridging), mine on request, build Litematica schematics together, fight or flee mobs, and look after their own gear and food. See its [README](botswarm/README.md).
+- **[botswarm/](botswarm/)**: the bots, written in Rust on [azalea](https://github.com/azalea-rs/azalea). They go anywhere (digging, pillaring and bridging in survival, flying in creative), recover by themselves when stuck, mine and farm on request, build Litematica schematics together (resumable, with in-game progress and failure reports), fight or flee mobs and back each other up, and look after their own gear and food. Settings live in `botswarm.toml`. See its [README](botswarm/README.md).
 - **[botcontrol/](botcontrol/)**: a client-side Fabric mod with a custom panel (press **B**), a status overlay and notifications. You can give orders, enter coordinates, upload `.litematic` files straight to the bots, build your selected Litematica placement, and manage who may command the bots. See its [README](botcontrol/README.md).
 
 The bots answer only to their owner and the players the owner authorizes. The mod and the bots talk over ordinary `/msg`, so it works on any server without a plugin. See [PROTOCOL.md](botswarm/PROTOCOL.md).

@@ -2,15 +2,14 @@
 
 use std::{collections::HashMap, fs};
 
-use azalea::{
-    BlockPos,
-    pathfinder::goals::ReachBlockPosGoal,
-    prelude::*,
-    registry::builtin::ItemKind,
-};
+use azalea::{BlockPos, prelude::*, registry::builtin::ItemKind};
 use azalea_inventory::operations::QuickMoveClick;
 
-use crate::{goto_within, is_kept};
+use crate::{
+    nav::{self, Opts, Outcome, Target},
+    state::{State, SwarmState},
+    survival::is_kept,
+};
 
 const FILE: &str = "supply.txt";
 
@@ -67,18 +66,15 @@ impl Chests {
 
 /// Supply chests nearest first.
 fn by_distance(bot: &Client) -> Vec<BlockPos> {
-    let mut list = bot.resource::<crate::SwarmState>().supply.lock().list().to_vec();
+    let mut list = bot.resource::<SwarmState>().supply.lock().list().to_vec();
     if let Ok(me) = bot.position() {
         list.sort_by(|a, b| a.center().distance_to(me).total_cmp(&b.center().distance_to(me)));
     }
     list
 }
 
-async fn open(bot: &Client, chest: BlockPos, current: &impl Fn() -> bool) -> Option<azalea::container::ContainerHandle> {
-    let Ok(world) = bot.world() else { return None };
-    let chunks = world.read().chunks.clone();
-    goto_within(bot, ReachBlockPosGoal::new(chest, chunks), 60, current).await;
-    if !current() {
+async fn open(bot: &Client, state: &State, chest: BlockPos, keep_going: &impl Fn() -> bool) -> Option<azalea::container::ContainerHandle> {
+    if nav::go(bot, state, Target::Reach(chest), Opts::job(60), keep_going).await != Outcome::Arrived || !keep_going() {
         return None;
     }
     bot.look_at(chest.center());
@@ -87,9 +83,9 @@ async fn open(bot: &Client, chest: BlockPos, current: &impl Fn() -> bool) -> Opt
 
 /// Put everything that isn't gear or food into supply chests. Returns false if there are no
 /// supply chests or none had room.
-pub async fn deposit(bot: &Client, current: &impl Fn() -> bool) -> bool {
+pub async fn deposit(bot: &Client, state: &State, keep_going: &impl Fn() -> bool) -> bool {
     for chest in by_distance(bot) {
-        let Some(container) = open(bot, chest, current).await else { continue };
+        let Some(container) = open(bot, state, chest, keep_going).await else { continue };
         let Ok(Some(menu)) = container.menu() else { continue };
         let slots = menu.slots();
         for i in menu.player_slots_range() {
@@ -109,13 +105,13 @@ pub async fn deposit(bot: &Client, current: &impl Fn() -> bool) -> bool {
 }
 
 /// Take up to the wanted number of each item from supply chests. Returns what it got.
-pub async fn withdraw(bot: &Client, wanted: &HashMap<ItemKind, u32>, current: &impl Fn() -> bool) -> HashMap<ItemKind, u32> {
+pub async fn withdraw(bot: &Client, state: &State, wanted: &HashMap<ItemKind, u32>, keep_going: &impl Fn() -> bool) -> HashMap<ItemKind, u32> {
     let mut got: HashMap<ItemKind, u32> = HashMap::new();
     for chest in by_distance(bot) {
-        if wanted.iter().all(|(k, n)| got.get(k).copied().unwrap_or(0) >= *n) || !current() {
+        if wanted.iter().all(|(k, n)| got.get(k).copied().unwrap_or(0) >= *n) || !keep_going() {
             break;
         }
-        let Some(container) = open(bot, chest, current).await else { continue };
+        let Some(container) = open(bot, state, chest, keep_going).await else { continue };
         let Ok(Some(menu)) = container.menu() else { continue };
         let slots = menu.slots();
         let player = menu.player_slots_range();
