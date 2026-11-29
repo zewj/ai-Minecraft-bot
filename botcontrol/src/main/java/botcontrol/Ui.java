@@ -26,6 +26,9 @@ final class Ui {
 	static final int FAINT = 0xFF5C6773;
 	static final int OK = 0xFF5BBF7A;
 	static final int BUSY = 0xFFD9A441;
+	/** Behaviour tags: creative in violet, survival in green, so the two read apart at a glance. */
+	static final int CREATIVE = 0xFFB48EDB;
+	static final int SURVIVAL = 0xFF8FBF6A;
 	static final int BAD = 0xFFD8615C;
 	static final int FOOD = 0xFFAAB4BE;
 
@@ -111,11 +114,43 @@ final class Ui {
 	/** A small outlined badge, such as CREATIVE, with its text at three quarters size. */
 	static void tag(GuiGraphicsExtractor g, Font font, String text, int x, int y, int color) {
 		g.outline(x, y, tagWidth(font, text), TAG_H, color);
+		small(g, font, text, x + 3, y + 2, color);
+	}
+
+	/** Text at three quarters size. */
+	private static void small(GuiGraphicsExtractor g, Font font, String text, int x, int y, int color) {
 		g.pose().pushMatrix();
-		g.pose().translate(x + 3, y + 2);
+		g.pose().translate(x, y);
 		g.pose().scale(TAG_SCALE, TAG_SCALE);
 		g.text(font, text, 0, 0, color, false);
 		g.pose().popMatrix();
+	}
+
+	/** CREATIVE or SURVIVAL, from the bot's behaviour; empty when its status line says neither. */
+	static String behaviour(Swarm.Bot bot) {
+		if (!bot.knowsBehaviour()) return "";
+		return bot.creative() ? "CREATIVE" : "SURVIVAL";
+	}
+
+	static int behaviourColor(Swarm.Bot bot) {
+		return bot.creative() ? CREATIVE : SURVIVAL;
+	}
+
+	/** "52/min · 1h12m left", or only one half of it, or empty when the bot measured neither. */
+	static String rate(Swarm.Bot bot) {
+		String perMinute = bot.bpm >= 0 ? bot.bpm + "/min" : "";
+		String left = bot.eta >= 0 ? duration(bot.eta) + " left" : "";
+		if (perMinute.isEmpty() || left.isEmpty()) return perMinute + left;
+		return perMinute + " \u00b7 " + left;
+	}
+
+	/** Seconds as "45s", "12m" or "1h12m"; minutes round up so a nearly done job never shows "0m". */
+	static String duration(int seconds) {
+		if (seconds < 60) return seconds + "s";
+		int minutes = (seconds + 59) / 60;
+		if (minutes < 60) return minutes + "m";
+		int hours = minutes / 60, rest = minutes % 60;
+		return rest == 0 ? hours + "h" : hours + "h" + rest + "m";
 	}
 
 	/** The text color of a log line. */

@@ -18,7 +18,7 @@ Files next to the working directory:
 | `botswarm.toml` | Settings (written with the defaults on the first run) |
 | `botswarm.log` | Log file (see `[log]`) |
 | `authorized.txt` | Players the owner authorized (`!auth name`) |
-| `supply.txt` | Supply chests (`!supply add x y z`) |
+| `supply.txt` | Supply chests (`!supply add [name] x y z`) |
 | `jobs.txt` | Builds in progress, so they survive restarts (`!resume`) |
 | `jobs.scaffold` | Scaffolding the builders put up, so it comes down after a restart |
 | `home.txt` | The home set with `!sethome` |
@@ -41,15 +41,20 @@ Type `!command` in chat for every bot, or `/msg <bot> command` for one bot. With
 | `mine here [branch\|strip] [x y z] [north\|south\|east\|west]` | Dig a branch mine (a 1x2 main tunnel with side branches every `mining.branch_spacing` blocks) or a strip mine (`mining.strip_count` parallel tunnels), at the bot's height, heading the way it faces. It takes ores in the walls with their whole vein, lights the tunnels with torches it carries (every `mining.torch_every` blocks), plugs lava and water, and empties into supply chests when full. Sending it again picks up where it stopped. |
 | `mine stairs y=<level>` | Dig a 1-wide staircase with 3 blocks of headroom down (or up) to that height. It never digs out the block it stands on, re-digs gravel that falls in, and plugs or turns away from lava, water and deep drops. |
 | `farm [radius]` | Harvest and replant ripe crops around you, until `stop` |
+| `guard [radius] [x y z]` | Stay within `radius` (default `combat.guard_radius`, 2 to 32) of the spot (default: you) and fight hostile mobs that come in, picking up their drops, until the next order |
 | `build <file> [x y z] [rot=90] [mirror=lr\|fb]` | Build a schematic with its origin there (default: your feet). Every bot that gets the order works on the same build. |
 | `clear x1 y1 z1 x2 y2 z2` | Dig out a box |
 | `resume` / `resume clear` | Restart the saved builds, or forget them |
 | `buildinfo` | Build progress, materials still needed, and why blocks failed |
+| `craft <item> [count]` | Craft tools, planks, sticks, torches, chests, furnaces, armor, slabs, stairs and more. Makes planks and sticks on the way, fetches missing ingredients from the supply chests, and uses a crafting table nearby (or puts one down). |
+| `smelt [item] [count]` | Smelt an item (all of it without a count) in a furnace nearby, or a smoker or blast furnace when it fits, putting down or crafting a furnace if needed. Bare `smelt` cooks the ores, raw metal, raw food, sand and clay it carries. Coal burns first; a few logs are kept back. |
+| `build preview <file> [rot=90] [mirror=lr\|fb]` | Size, materials, scaffolding needs and rough build times of a schematic, without building it |
 | `creative auto\|on\|off` | Creative behaviour: follow the server's gamemode, or force it on or off |
-| `supply add x y z` / `remove` / `list` / `clear` | Chests the builders take materials from and the miners drop loot into |
+| `supply add [name] x y z` / `remove x y z\|name` / `list` / `clear` | Chests the builders take materials from and the miners drop loot into. A name lets `deposit`/`withdraw` pick that chest. |
 | `give [player]` | Bring over everything that isn't gear or food |
-| `deposit [item] [count]` | Put items into the supply chests: everything that isn't gear or food, or just that item (up to `count`) |
-| `withdraw <item> [count]` | Take an item from the supply chests (default: one stack) |
+| `deposit [item] [count] [in <chest>]` | Put items into the supply chests: everything that isn't gear or food, or just that item (up to `count`) |
+| `deposit all [except gear,food,tools,blocks] [in <chest>]` | Put everything in, or everything but the kinds named. Gear is tools, weapons, armor, shields, totems and torches. |
+| `withdraw <item> [count\|all] [from <chest>]`, `withdraw all [from <chest>]` | Take an item from the supply chests (default: one stack), or as much as fits |
 | `sort` | Tidy the inventory: merge stacks, then gear, food, blocks and the rest, in order. The hotbar stays as it is. |
 | `materials <file>` | A schematic's material list (the full list is saved to `schematics/<file>.materials.txt`) |
 | `schematics` | List the schematic files |
@@ -93,6 +98,10 @@ When a target is in an unloaded chunk, the bot goes as far as it can and waits f
 - **Speed:** once a bot is in place, it places every block in reach of that spot before moving on, up to `build.max_places_per_tick` per tick (each aimed separately; set it to 1 for strict anti-cheats). It skips walking or flying when the next block is already in reach, and picks spots with a lot of work around them.
 - **Progress:** `buildinfo` shows done/total, the current layer, the speed in blocks per minute and a rough time left; `status` shows the time left too. The log gets a speed line about once a minute.
 - **Lag:** the wait for the server to confirm a block adapts to how fast the server answers, and a late answer doesn't count as a failure. Parts of the build in unloaded chunks are approached and waited for.
+- **Complex blocks:** blocks go in after what they rest on or hang from. Observers wait for the block they watch, redstone near a piston waits for the piston, and the second chest of a double chest waits for the first. Doors get the planned hinge, and the upper half of doors and tall plants and the head of a bed count as done once the first half is right. Properties the game works out from neighbours (connections, stair shape, power, waterlogging) aren't compared.
+- **Liquids and falling blocks:** sand and gravel the plan leaves floating are skipped (listed in `buildinfo`). Digging next to water or lava doesn't let it flood the build: the bot plugs it or puts the planned block straight back. Planned water and lava are poured last if the bot has buckets.
+- **Full inventory:** a survival builder drops whatever the rest of the build doesn't need into the supply chests.
+- **Preview:** `build preview <file>` estimates a build's materials and time with `build.preview_creative_per_min` and `build.preview_survival_per_min`.
 - **Final check:** at the end they check the whole build once more and fix anything that changed.
 
 ## One bot: the fast path
@@ -113,7 +122,12 @@ Each bot remembers the order it's carrying out. After a disconnect it reconnects
 ## Combat and survival
 
 - **Fighting:** bots fight hostile mobs with crits when they're geared (a sword and 2+ armor pieces), run when they're hurt (`combat.flee_below_health`) or under-geared, and back away from creepers. An idle, geared bot also goes to help another bot fighting within `combat.help_radius`.
-- **Gear:** they use a shield against archers, wear their best armor, keep a totem in the off-hand, keep their best tools in the hotbar, and eat when hungry.
+- **Kiting** (`combat.kite`): idle and guarding bots fight on the move. They zigzag in on archers, blazes and evokers, hit a creeper and back off before it blows, and step back from vindicators, ravagers and brutes while the sword recharges. They check the ground first, so they never back into lava, fire or a drop.
+- **Potions** (`survival.use_potions`): healing and regeneration (or a golden apple) at `survival.potion_health` or below, fire resistance when burning, strength in a fight, speed when fleeing. Splash potions are thrown at their own feet. Potions are never deposited or given away.
+- **Gear:** they use a shield against archers, wear their best armor, keep a totem in the off-hand and keep their best tools in the hotbar. With `survival.repair_armor`, an idle bot repairs worn armor at an anvil nearby (if it has the material and the levels), or combines two damaged pieces.
+- **Tools:** each block is mined with the fastest tool in the whole inventory (`survival.auto_tool`). When the last pickaxe breaks, the bot crafts the best one its inventory and supply chests allow (`crafting.auto_tools`); `chop` crafts an axe first. `survival.save_tools` spares tools with 5 uses left instead, for repairing.
+- **Food** (`survival.smart_food`): the food that fits the hunger best, the most filling one when hurt, and rotten flesh or spider eyes only when starving.
+- **Full inventory:** miners and builders empty what they don't need into the supply chests and carry on.
 - **Movement tricks:** the server owner allows the ones in `cheats.rs`: no fall damage and no sprint hunger.
 
 ## Logging
@@ -139,7 +153,8 @@ Logs use `tracing`. They go to the console and to `log.file` (`botswarm.log`), f
 | `farm.rs`, `supply.rs` | Farming, supply chests and `deposit`/`withdraw` |
 | `jobs.rs` | Saved builds and resuming orders |
 | `inventory.rs`, `home.rs` | Inventory sorting and item names, the saved home |
-| `combat.rs`, `survival.rs`, `cheats.rs` | Fighting, eating and gear, movement tricks |
+| `combat.rs`, `survival.rs`, `guard.rs`, `cheats.rs` | Fighting and kiting, eating, potions, tools and armor repair, guarding, movement tricks |
+| `craft/` | Recipes (`recipes.rs`), crafting and tool replacement (`mod.rs`), smelting (`smelt.rs`) |
 | `schematic.rs`, `upload.rs`, `auth.rs` | Litematica files, chat uploads, authorization |
 
 ## Protocol

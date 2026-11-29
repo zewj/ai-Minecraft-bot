@@ -1,5 +1,5 @@
 //! Placing a block in the exact state a schematic asks for: facing, axis, top or bottom
-//! half, wall or floor, sign rotation...
+//! half, wall or floor, sign rotation... and pouring planned water and lava from buckets.
 //!
 //! Vanilla decides those from how the player places the block: which face they click,
 //! where on it, and which way they look. Each kind of block has its own rule (stairs face the
@@ -37,16 +37,20 @@ use azalea::{
     entity::{LookDirection, Physics},
     interact::BlockStatePredictionHandler,
     movement::LastSentLookDirection,
-    physics::collision::BlockWithShape,
+    physics::{
+        clip::{BlockShapeType, ClipContext, FluidPickType, clip},
+        collision::BlockWithShape,
+    },
     prelude::*,
     protocol::{
         common::movements::MoveFlags,
-        packets::game::{ServerboundMovePlayerRot, ServerboundUseItemOn, s_interact::InteractionHand, s_use_item_on::BlockHit},
+        packets::game::{ServerboundMovePlayerRot, ServerboundUseItem, ServerboundUseItemOn, s_interact::InteractionHand, s_use_item_on::BlockHit},
     },
+    world::World,
 };
-pub use compare::{completes_double_slab, first_difference, matches, needs_toggle};
-pub use plan::has_support;
-use plan::{Click, plan};
+pub use compare::{completes_double_slab, first_difference, matches, needs_toggle, needs_water};
+pub use plan::{chest_partner, has_support, offset, opposite, parse_dir};
+use plan::{Click, hit_point, plan};
 pub use rules::{Rules, block_id};
 
 use crate::gamemode;
@@ -307,6 +311,64 @@ pub async fn toggle(bot: &Client, pos: BlockPos) -> bool {
     // Empty-handed is safest: holding a block would place it if the click didn't toggle.
     send_click(bot, Click { block: pos, face: Direction::Up, hit, yaw, pitch: 30., airplace: false });
     wait_changes(bot, &[(pos, before, 0)], 0).await[0] != before
+}
+
+/// Empty the bucket in hand into `pos`: into the block there (`into`: waterlogging it), or
+/// into the empty space there. A bucket goes where the player looks, not where it clicks, so
+/// the aim is checked with a ray first: at the block itself, or at a face of a solid
+/// neighbour that touches `pos` (one that can't hold water itself, or the water would go into
+/// it instead). Returns whether the block changed.
+pub async fn pour(bot: &Client, pos: BlockPos, into: bool) -> bool {
+    // Standing up: the server casts the ray from a sneaking player's lower eyes.
+    set_sneak(bot, false).await;
+    let (Some(eye), Ok(world)) = (eye_pos(bot), bot.world()) else { return false };
+    let Some(point) = pour_aim(&world.read(), pos, into, eye) else { return false };
+    let before = world.read().get_block_state(pos).unwrap_or_default();
+    let (dx, dy, dz) = (point.x - eye.x, point.y - eye.y, point.z - eye.z);
+    let yaw = (-dx.atan2(dz).to_degrees()) as f32;
+    let pitch = (-dy.atan2((dx * dx + dz * dz).sqrt()).to_degrees()) as f32;
+    aim(bot, yaw, pitch);
+    let look = bot.ecs.read().get::<LookDirection>(bot.entity).copied().unwrap_or_else(|| LookDirection::new(yaw, pitch));
+    let seq = bot
+        .ecs
+        .write()
+        .get_mut::<BlockStatePredictionHandler>(bot.entity)
+        .map(|mut h| h.start_predicting())
+        .unwrap_or(0);
+    bot.write_packet(ServerboundUseItem { hand: InteractionHand::MainHand, seq, y_rot: look.y_rot(), x_rot: look.x_rot() });
+    bot.ecs.write().trigger(azalea::interact::SwingArmEvent { entity: bot.entity });
+    wait_changes(bot, &[(pos, before, 0)], 0).await[0] != before
+}
+
+/// The point to look at so a bucket empties into `pos`, if there is one within reach.
+fn pour_aim(world: &World, pos: BlockPos, into: bool, eye: Vec3) -> Option<Vec3> {
+    let ray_hits = |point: Vec3, block: BlockPos, face: Option<Direction>| {
+        let distance = point.distance_to(eye);
+        if distance > REACH || distance < 0.01 {
+            return false;
+        }
+        // A little past the point, so the ray surely reaches the face.
+        let k = (distance + 0.3) / distance;
+        let to = Vec3::new(eye.x + (point.x - eye.x) * k, eye.y + (point.y - eye.y) * k, eye.z + (point.z - eye.z) * k);
+        let hit = clip(&world.chunks, ClipContext {
+            from: eye,
+            to,
+            block_shape_type: BlockShapeType::Outline,
+            fluid_pick_type: FluidPickType::None,
+        });
+        !hit.miss && hit.block_pos == block && face.is_none_or(|f| hit.direction == f)
+    };
+    if into {
+        let center = pos.center();
+        return ray_hits(center, pos, None).then_some(center);
+    }
+    [Direction::Up, Direction::North, Direction::East, Direction::South, Direction::West, Direction::Down].into_iter().find_map(|face| {
+        let block = offset(pos, opposite(face));
+        let state = world.get_block_state(block)?;
+        let solid = !state.is_collision_shape_empty() && state.get_property("waterlogged").is_none();
+        let point = hit_point(pos, face, 0.5);
+        (solid && ray_hits(point, block, Some(face))).then_some(point)
+    })
 }
 
 #[cfg(test)]

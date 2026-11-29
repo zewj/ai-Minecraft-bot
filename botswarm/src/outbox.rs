@@ -128,21 +128,26 @@ pub fn status(bot: &Client, state: &State) -> eyre::Result<(String, String)> {
         .map(|m| m.slots()[9..=44].iter().filter(|i| !i.is_empty() && !is_kept(i)).map(|i| i.count()).sum())
         .unwrap_or(0);
     let gm = gamemode::name(bot);
+    // What the bot acts like, which can differ from the server's gamemode (`creative on|off`).
+    let behaviour = if gamemode::creative(bot) { "creative" } else { "survival" };
     let nav = state.nav().as_str();
+    let rate = *state.rate.lock();
     let human = format!(
-        "{doing}, {health:.0}/20 health, {food}/20 food, at {:.0} {:.0} {:.0}, carrying {loot} items ({gm}{})",
+        "{doing}, {health:.0}/20 health, {food}/20 food, at {:.0} {:.0} {:.0}, carrying {loot} items ({gm}{}{})",
         pos.x,
         pos.y,
         pos.z,
+        if behaviour == gm { String::new() } else { format!(", acting {behaviour}") },
         if nav == "ok" { String::new() } else { format!(", {nav}") }
     );
-    let machine = format!(
-        "@bc st {} mode={mode} gm={gm} nav={nav} hp={health:.0} food={food} pos={:.0},{:.0},{:.0} | {doing}, carrying {loot} items",
-        bot.username(),
-        pos.x,
-        pos.y,
-        pos.z
-    );
+    let mut fields = format!("mode={mode} gm={gm} beh={behaviour} nav={nav} hp={health:.0} food={food} pos={:.0},{:.0},{:.0}", pos.x, pos.y, pos.z);
+    if let Some(r) = rate {
+        fields.push_str(&format!(" bpm={:.0}", r.per_min));
+        if let Some(eta) = r.eta {
+            fields.push_str(&format!(" eta={}", eta.as_secs()));
+        }
+    }
+    let machine = format!("@bc st {} {fields} | {doing}, carrying {loot} items", bot.username());
     Ok((human, machine))
 }
 

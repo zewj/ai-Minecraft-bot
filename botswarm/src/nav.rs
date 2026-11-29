@@ -637,6 +637,7 @@ pub fn stop(bot: &Client, state: &State) -> u64 {
     *state.follow_target.lock() = None;
     *state.order.lock() = None;
     state.activity.lock().clear();
+    *state.rate.lock() = None;
     state.stuck_stage.store(0, SeqCst);
     *state.last_moved.lock() = None;
     state.set_nav(NavStatus::Ok);

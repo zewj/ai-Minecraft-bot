@@ -69,6 +69,10 @@ final class Swarm {
 		String mode = "";
 		/** Game mode (survival, creative, ...) and navigation state (ok, stuck, flying); empty when the line has none. */
 		String gm = "", nav = "";
+		/** The behaviour the bot uses (creative or survival); differs from {@code gm} when forced with "creative on|off". */
+		String beh = "";
+		/** Blocks per minute and seconds left of the current job, or -1 while the job can't measure them. */
+		int bpm = -1, eta = -1;
 		int hp = -1, food = -1;
 		String pos = "", activity = "";
 		/** Job progress from 0 to 1, or -1 when the status line has none. */
@@ -85,8 +89,19 @@ final class Swarm {
 			return !mode.isEmpty() && !mode.equals("idle");
 		}
 
+		/** Creative behaviour: what {@code beh} says, else the game mode (older bots send no {@code beh}). */
 		boolean creative() {
-			return gm.equals("creative");
+			return beh.isEmpty() ? gm.equals("creative") : beh.equals("creative");
+		}
+
+		/** Whether the status line says anything about creative or survival. */
+		boolean knowsBehaviour() {
+			return !beh.isEmpty() || !gm.isEmpty();
+		}
+
+		/** True when the behaviour was forced against the game mode ("creative on" in survival, "creative off" in creative). */
+		boolean forced() {
+			return !beh.isEmpty() && !gm.isEmpty() && beh.equals("creative") != gm.equals("creative");
 		}
 
 		boolean stuck() {
@@ -551,9 +566,12 @@ final class Swarm {
 			saveBots();
 			version++;
 		}
-		// gm and nav are optional, and older bots send neither: a line without them clears them.
+		// gm, beh, nav, bpm and eta are optional, and older bots send none of them: a line without them clears them.
 		bot.gm = "";
+		bot.beh = "";
 		bot.nav = "";
+		bot.bpm = -1;
+		bot.eta = -1;
 		for (int i = 1; i < words.length; i++) {
 			int eq = words[i].indexOf('=');
 			if (eq <= 0) continue;
@@ -562,6 +580,9 @@ final class Swarm {
 				case "mode" -> bot.mode = value;
 				case "gm" -> bot.gm = value.toLowerCase(Locale.ROOT);
 				case "nav" -> bot.nav = value.toLowerCase(Locale.ROOT);
+				case "beh" -> bot.beh = value.toLowerCase(Locale.ROOT);
+				case "bpm" -> bot.bpm = Math.max(-1, parseInt(value));
+				case "eta" -> bot.eta = Math.max(-1, parseInt(value));
 				case "hp" -> bot.hp = parseInt(value);
 				case "food" -> bot.food = parseInt(value);
 				case "pos" -> bot.pos = value.replace(",", ", ");

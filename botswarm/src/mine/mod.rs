@@ -174,6 +174,11 @@ pub async fn run(bot: Client, state: State, job: u64, targets: Arc<Targets>, quo
     let mut explored = 0;
     let mut chunk_waits = 0;
     let mut finished_msg = None;
+    let mut tried_tool = false;
+    // Chopping with bare hands is slow: craft an axe first if the logs or chests allow one.
+    if !gamemode::creative(&bot) && !kinds.is_empty() && kinds.iter().all(|k| LOGS.contains(k)) {
+        crate::craft::ensure_tool(&bot, &state, crate::craft::ToolKind::Axe, &keep_going).await;
+    }
     let started = Instant::now();
     let mined_before = quota.mined.load(SeqCst);
     let online = loop {
@@ -193,7 +198,7 @@ pub async fn run(bot: Client, state: State, job: u64, targets: Arc<Targets>, quo
         let mut activity = format!("mining {} {}", targets.label, quota.progress());
         if let Some(r) = &quota.remaining {
             let done = (quota.mined.load(SeqCst) - mined_before).max(0) as u32;
-            activity += &eta_note(done, done + r.load(SeqCst).max(0) as u32, started);
+            activity += &eta_note(&state, done, done + r.load(SeqCst).max(0) as u32, started);
         }
         *state.activity.lock() = activity;
         // Creative players don't get hungry, don't need tools, and get no drops to carry.
@@ -211,6 +216,15 @@ pub async fn run(bot: Client, state: State, job: u64, targets: Arc<Targets>, quo
                 break true;
             }
             continue;
+        }
+        // A broken (or missing) pickaxe: craft a new one, once per time it goes missing.
+        if !creative && pickaxe_tier(&bot).is_none() {
+            if !tried_tool {
+                tried_tool = true;
+                crate::craft::ensure_tools(&bot, &state, &keep_going).await;
+            }
+        } else {
+            tried_tool = false;
         }
         // Drop kinds this bot can't harvest, and say so once.
         let tier = if creative { Some(3) } else { pickaxe_tier(&bot) };
@@ -314,8 +328,15 @@ fn chunks_loaded(bot: &Client) -> bool {
         .all(|(dx, dz)| world.get_block_state(BlockPos::new(here.x + dx, here.y, here.z + dz)).is_some())
 }
 
-/// ", ~3m left" for a status line, or nothing until there's a rate to go by.
-fn eta_note(done: u32, total: u32, started: Instant) -> String {
+/// ", ~3m left" for a status line, or nothing until there's a rate to go by. Also records the
+/// rate for the mod's overlay.
+fn eta_note(state: &State, done: u32, total: u32, started: Instant) -> String {
+    let minutes = started.elapsed().as_secs_f64() / 60.;
+    if done >= 3 && minutes > 0. {
+        let per_min = done as f64 / minutes;
+        let eta = (done < total).then(|| std::time::Duration::from_secs_f64((total - done) as f64 / per_min * 60.));
+        *state.rate.lock() = Some(crate::state::Rate { per_min, eta });
+    }
     eta(done, total, started.elapsed()).map(|e| format!(", {e}")).unwrap_or_default()
 }
 
@@ -348,7 +369,7 @@ async fn mine_one(bot: &Client, state: &State, block: BlockPos, creative: bool, 
         return false;
     }
     bot.look_at(block.center());
-    let _ = bot.mine_with_auto_tool(block).await;
+    let _ = crate::survival::mine_block(&bot, block).await;
     let gone = wait_mined(bot, block).await;
     if gone && !creative && keep_going() {
         // Step into the hole (or under it, for logs up a tree) so the drop gets picked up.

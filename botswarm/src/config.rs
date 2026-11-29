@@ -17,6 +17,8 @@ pub struct Config {
     pub combat: Combat,
     pub log: Log,
     pub mining: Mining,
+    pub survival: Survival,
+    pub crafting: Crafting,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -99,11 +101,25 @@ pub struct Build {
     /// Blocks placed per tick when several are within reach (each with its own aim). Vanilla
     /// has no limit; anti-cheat plugins may want 1.
     pub max_places_per_tick: u32,
+    /// `build preview` estimate: blocks a creative builder places per minute for each click
+    /// allowed per tick (`max_places_per_tick`). Conservative: flying between spots included.
+    pub preview_creative_per_min: f64,
+    /// `build preview` estimate: blocks a survival builder places per minute, walking,
+    /// scaffolding and restocking included.
+    pub preview_survival_per_min: f64,
 }
 
 impl Default for Build {
     fn default() -> Self {
-        Build { claim_lease_secs: 45, max_failures: 5, auto_resume: true, restock_per_item: 256, max_places_per_tick: 4 }
+        Build {
+            claim_lease_secs: 45,
+            max_failures: 5,
+            auto_resume: true,
+            restock_per_item: 256,
+            max_places_per_tick: 4,
+            preview_creative_per_min: 100.,
+            preview_survival_per_min: 25.,
+        }
     }
 }
 
@@ -125,15 +141,62 @@ impl Default for Chat {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Combat {
+    /// Run from fights at or below this health (out of 20).
     pub flee_below_health: f32,
     /// Bots go and fight mobs attacking another bot nearby.
     pub help_allies: bool,
     pub help_radius: f64,
+    /// Idle and guarding bots fight on the move: rush archers in a zigzag, hit creepers and
+    /// back off before they blow, back away from heavy hitters while the sword recharges.
+    /// Never steps toward lava or a drop.
+    pub kite: bool,
+    /// Default `guard` radius in blocks.
+    pub guard_radius: f64,
+    /// Guarding bots pick up drops inside the guarded area.
+    pub guard_pickup: bool,
 }
 
 impl Default for Combat {
     fn default() -> Self {
-        Combat { flee_below_health: 8., help_allies: true, help_radius: 24. }
+        Combat { flee_below_health: 8., help_allies: true, help_radius: 24., kite: true, guard_radius: 12., guard_pickup: true }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Survival {
+    /// Mine each block with the fastest tool in the whole inventory (false: hotbar only).
+    pub auto_tool: bool,
+    /// Don't use a tool with 5 or fewer uses left, so it can still be repaired. Off by default:
+    /// a spared pickaxe stops mining, while a broken one gets replaced (`crafting.auto_tools`).
+    pub save_tools: bool,
+    /// Eat the food that fits the hunger best, and harmful food only when starving.
+    pub smart_food: bool,
+    /// Repair worn armor when idle: at an anvil nearby with the material and the levels, or
+    /// by combining two damaged unenchanted pieces in the crafting grid.
+    pub repair_armor: bool,
+    /// Repair armor below this fraction of its durability.
+    pub repair_below: f64,
+    /// How far to look for an anvil, in blocks.
+    pub anvil_radius: f64,
+    /// Drink or throw potions (and eat golden apples) when low, burning or fighting.
+    pub use_potions: bool,
+    /// Health (out of 20) at or below which healing potions get used.
+    pub potion_health: f32,
+}
+
+impl Default for Survival {
+    fn default() -> Self {
+        Survival {
+            auto_tool: true,
+            save_tools: false,
+            smart_food: true,
+            repair_armor: false,
+            repair_below: 0.25,
+            anvil_radius: 32.,
+            use_potions: true,
+            potion_health: 8.,
+        }
     }
 }
 
@@ -173,6 +236,26 @@ pub struct Mining {
 impl Default for Mining {
     fn default() -> Self {
         Mining { branch_length: 64, branch_spacing: 3, side_branch_length: 16, strip_count: 5, torch_every: 8, vein_limit: 32 }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Crafting {
+    /// Craft a new pickaxe (the best the materials allow) when the last one breaks.
+    pub auto_tools: bool,
+    /// How far to look for a crafting table before placing or crafting one.
+    pub table_search_radius: i32,
+    /// How far to look for a furnace (or smoker or blast furnace) before placing or crafting one.
+    pub furnace_search_radius: i32,
+    /// Logs kept back from burning as furnace fuel while other fuel is left, for planks and
+    /// sticks later.
+    pub keep_logs: u32,
+}
+
+impl Default for Crafting {
+    fn default() -> Self {
+        Crafting { auto_tools: true, table_search_radius: 32, furnace_search_radius: 32, keep_logs: 4 }
     }
 }
 

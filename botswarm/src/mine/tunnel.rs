@@ -182,7 +182,7 @@ async fn clear(bot: &Client, cells: &[BlockPos], keep_going: &impl Fn() -> bool)
                 return false;
             }
             bot.look_at(c.center());
-            let _ = bot.mine_with_auto_tool(c).await;
+            let _ = crate::survival::mine_block(&bot, c).await;
             super::wait_mined(bot, c).await;
             dug = true;
         }
@@ -305,8 +305,8 @@ async fn upkeep(bot: &Client, state: &State, keep_going: &impl Fn() -> bool) -> 
     if gamemode::creative(bot) {
         return Ok(());
     }
-    if pickaxe_tier(bot).is_none() {
-        return Err("I need a pickaxe to dig tunnels.".into());
+    if pickaxe_tier(bot).is_none() && !(crate::craft::ensure_tools(bot, state, keep_going).await && pickaxe_tier(bot).is_some()) {
+        return Err("I need a pickaxe to dig tunnels (and couldn't craft one).".into());
     }
     eat_if_needed(bot.clone(), state.clone()).await;
     combat::manage_gear(bot, state);
@@ -367,7 +367,7 @@ pub async fn branch(bot: Client, state: State, job: u64, origin: BlockPos, dir: 
             continue;
         }
         let left = total - i as u32;
-        *state.activity.lock() = format!("{what} {i}/{total} blocks, {found} ores{}", eta_note(dug, dug + left, started));
+        *state.activity.lock() = format!("{what} {i}/{total} blocks, {found} ores{}", eta_note(&state, dug, dug + left, started));
 
         // Past a spot that was too dangerous: nothing beyond it can be reached.
         if blocked.contains(&step.from) {
@@ -469,7 +469,7 @@ pub async fn stairs(bot: Client, state: State, job: u64, target_y: i32, reply: O
             break (true, Some(format!("Reached y={target_y} at {} {}: {done} steps, {found} ores.", feet.x, feet.z)));
         }
         let to_go = (feet.y - target_y).unsigned_abs();
-        *state.activity.lock() = format!("stairs to y={target_y}, {to_go} to go{}", eta_note(done, done + to_go, started));
+        *state.activity.lock() = format!("stairs to y={target_y}, {to_go} to go{}", eta_note(&state, done, done + to_go, started));
 
         let step = stair_step(feet, dir, target_y < feet.y);
         let depth = drop_below(&bot, step.feet, 4);

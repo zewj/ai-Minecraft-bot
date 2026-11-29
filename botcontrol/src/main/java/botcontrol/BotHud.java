@@ -7,9 +7,12 @@ import net.minecraft.client.gui.GuiGraphicsExtractor;
 
 import java.util.List;
 
-/** The corner overlay (one row per bot, with a C badge for bots in creative mode) and the mod's own toasts. */
+/**
+ * The corner overlay (one row per bot, with a C or S badge for creative or survival behaviour, and a small line with
+ * speed, time left and a forced behaviour when there is any) and the mod's own toasts.
+ */
 final class BotHud {
-	private static final int WIDTH = 140, ROW = 18, MAX_ROWS = 6;
+	private static final int WIDTH = 140, ROW = 18, DETAIL = 10, MAX_ROWS = 6;
 	private static final int TOAST_W = 180, TOAST_H = 30;
 
 	private BotHud() {}
@@ -26,23 +29,29 @@ final class BotHud {
 		int shown = Math.min(list.size(), MAX_ROWS);
 		Upload upload = Swarm.upload;
 		boolean uploading = upload != null && upload.state == Upload.State.RUNNING;
-		int rows = shown + (list.size() > shown ? 1 : 0) + (uploading ? 1 : 0);
+		int height = (list.size() > shown ? ROW : 0) + (uploading ? ROW : 0);
+		for (int i = 0; i < shown; i++) height += rowHeight(list.get(i));
 		int x = 6, y = 6;
-		Ui.round(g, x, y, WIDTH, rows * ROW + 6, 0xC0101418);
+		Ui.round(g, x, y, WIDTH, height + 6, 0xC0101418);
 		int left = x + 8, right = x + WIDTH - 8;
 		int rowY = y + 5;
-		for (int i = 0; i < shown; i++, rowY += ROW) {
+		for (int i = 0; i < shown; i++) {
 			Swarm.Bot bot = list.get(i);
 			Ui.dot(g, left, rowY + 2, Ui.status(bot));
 			// The overlay is narrow: no "flying" suffix here, only the card shows it.
 			String mode = bot.mode.isEmpty() ? "-" : bot.stuck() ? "stuck" : bot.mode;
 			Ui.textRight(g, font, mode, right, rowY, Ui.modeColor(bot));
-			int badge = bot.creative() ? Ui.tagWidth(font, "C") + 4 : 0;
+			String tag = Ui.behaviour(bot);
+			String letter = tag.isEmpty() ? "" : tag.substring(0, 1);
+			int badge = letter.isEmpty() ? 0 : Ui.tagWidth(font, letter) + 4;
 			String name = Ui.fit(font, bot.name, right - left - 10 - font.width(mode) - 6 - badge);
 			g.text(font, name, left + 8, rowY, Ui.TEXT, false);
-			if (badge > 0) Ui.tag(g, font, "C", left + 8 + font.width(name) + 3, rowY - 1, Ui.ACCENT);
+			if (badge > 0) Ui.tag(g, font, letter, left + 8 + font.width(name) + 3, rowY - 1, Ui.behaviourColor(bot));
 			if (bot.hp >= 0) Ui.bar(g, left + 8, rowY + 11, 28, 2, bot.hp / 20f, Ui.health(bot.hp));
 			if (bot.progress >= 0 && bot.busy()) Ui.bar(g, left + 42, rowY + 11, right - left - 42, 2, bot.progress, Ui.ACCENT);
+			String detail = detail(bot);
+			if (!detail.isEmpty()) g.text(font, Ui.fit(font, detail, right - left - 8), left + 8, rowY + 16, Ui.MUTED, false);
+			rowY += rowHeight(bot);
 		}
 		if (list.size() > shown) {
 			g.text(font, "+" + (list.size() - shown) + " more", left + 8, rowY, Ui.FAINT, false);
@@ -53,6 +62,21 @@ final class BotHud {
 			g.text(font, Ui.fit(font, text, right - left), left, rowY, Ui.MUTED, false);
 			Ui.bar(g, left, rowY + 11, right - left, 2, upload.chunks == 0 ? 0 : upload.sent() / (float) upload.chunks, Ui.ACCENT);
 		}
+	}
+
+	/**
+	 * Speed and time left, and "forced" when the behaviour (the badge) differs from the game mode; empty when there is
+	 * neither.
+	 */
+	private static String detail(Swarm.Bot bot) {
+		String rate = Ui.rate(bot);
+		if (!bot.forced()) return rate;
+		String forced = (bot.creative() ? "creative" : "survival") + " forced";
+		return rate.isEmpty() ? forced : rate + " \u00b7 forced";
+	}
+
+	private static int rowHeight(Swarm.Bot bot) {
+		return detail(bot).isEmpty() ? ROW : ROW + DETAIL;
 	}
 
 	private static void toasts(GuiGraphicsExtractor g, Font font, int screenWidth) {

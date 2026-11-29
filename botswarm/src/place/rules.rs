@@ -126,5 +126,12 @@ mod tests {
         assert_eq!(rule("wall_torch"), FacingRule::Clicked);
         assert_eq!(rule("hopper"), FacingRule::IntoClicked);
         assert_eq!(rule("anvil"), FacingRule::Clockwise);
+        // Redstone parts: repeaters, comparators, pistons and droppers face away from the
+        // player; observers look the way the player looks.
+        for name in ["repeater", "comparator", "piston", "sticky_piston", "dropper", "dispenser"] {
+            assert_eq!(rule(name), FacingRule::Opposite, "{name}");
+        }
+        assert_eq!(rule("observer"), FacingRule::Look);
+        assert_eq!(rule("white_bed"), FacingRule::Look);
     }
 }

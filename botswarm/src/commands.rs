@@ -13,7 +13,7 @@ use azalea::{BlockPos, Vec3, client_chat::ChatPacket, prelude::*};
 use crate::{
     SCHEMATICS,
     auth::{Role, valid_player_name},
-    build, farm, gamemode, home, inventory, jobs, mine,
+    build, craft, farm, gamemode, guard, home, inventory, jobs, mine,
     nav::{self, Opts, Target, find_player, stop},
     outbox::{self, add_watcher, say},
     schematic::{self, Mirror, Transform},
@@ -153,9 +153,10 @@ struct Order<'a> {
 
 const HELP: &str = "Commands: status stop come [x y z] | follow [player] | goto x y z / x z / y / player <name> | home, sethome [x y z] | \
     mine <blocks|alias> [count] | mine here [branch|strip] [north|south|east|west] | mine stairs y=<level> | chop | farm [radius] | \
-    give [player] | deposit [item] [count] | withdraw <item> [count] | sort | build <file> [x y z] [rot=90] [mirror=lr|fb] | \
-    clear x1 y1 z1 x2 y2 z2 | resume | buildinfo | supply add|remove x y z, list, clear | creative auto|on|off | materials <file> | \
-    schematics | bots | auth/unauth <player> | authlist";
+    guard [radius] [x y z] | give [player] | deposit [all [except gear,food]] [item] [count] [in <chest>] | \
+    withdraw <item|all> [count] [from <chest>] | sort | craft <item> [count] | smelt [item] [count] | \
+    build <file> [x y z] [rot=90] [mirror=lr|fb] | build preview <file> | clear x1 y1 z1 x2 y2 z2 | resume | buildinfo | \
+    supply add [name] x y z, remove, list, clear | creative auto|on|off | materials <file> | schematics | bots | auth/unauth <player> | authlist";
 
 impl Order<'_> {
     fn is_leader(&self) -> bool {
@@ -324,6 +325,29 @@ impl Order<'_> {
                 self.ack(&format!("Farming within {radius} blocks."));
                 tokio::spawn(farm::run(bot.clone(), state.clone(), job, center, radius, self.job_reply()));
             }
+            "guard" => {
+                let usage = || eyre::eyre!("guard [radius] [x y z]");
+                let n: Vec<f64> = args.iter().map(|a| a.parse::<f64>()).collect::<Result<_, _>>().map_err(|_| usage())?;
+                let (radius, at) = match n[..] {
+                    [] => (crate::config::get().combat.guard_radius, None),
+                    [r] => (r, None),
+                    [x, y, z] => (crate::config::get().combat.guard_radius, Some((x, y, z))),
+                    [r, x, y, z] => (r, Some((x, y, z))),
+                    _ => return Err(usage()),
+                };
+                if !(2.0..=32.0).contains(&radius) {
+                    eyre::bail!("the radius must be 2 to 32");
+                }
+                let center = match at {
+                    Some((x, y, z)) => Vec3::new(x.floor() + 0.5, y.floor(), z.floor() + 0.5),
+                    None => self.sender_pos().or_else(|| bot.position().ok()).ok_or_else(|| eyre::eyre!("I don't know where I am"))?,
+                };
+                // Remembered with the spot, so a reconnect guards the same place.
+                let command = format!("guard {radius} {:.0} {:.0} {:.0}", center.x.floor(), center.y.floor(), center.z.floor());
+                let job = self.new_job(&command, Mode::Guard);
+                self.ack(&format!("Guarding {radius:.0} blocks around {:.0} {:.0} {:.0}.", center.x.floor(), center.y.floor(), center.z.floor()));
+                tokio::spawn(guard::guard(bot.clone(), state.clone(), job, center, radius, self.job_reply()));
+            }
             "give" => {
                 let to = args.first().map_or(self.sender.clone(), |s| s.to_string());
                 let job = self.new_job(&format!("give {to}"), Mode::Give);
@@ -348,30 +372,42 @@ impl Order<'_> {
                 tokio::spawn(nav::trip(bot.clone(), state.clone(), job, Target::Block(pos), Opts::job(0), self.job_reply()));
             }
             "deposit" => {
-                let item = args.first().map(|a| inventory::parse_item(a)).transpose()?;
-                let count = match args.get(1) {
-                    Some(c) => Some(c.parse::<u32>().ok().filter(|&c| c > 0).ok_or_else(|| eyre::eyre!("count must be a positive number"))?),
-                    None => None,
-                };
+                let request = supply::parse_request(&args, false)?;
                 let job = self.new_job(command, Mode::Items);
-                tokio::spawn(supply::deposit_job(bot.clone(), state.clone(), job, item, count, self.reply.clone()));
+                tokio::spawn(supply::deposit_job(bot.clone(), state.clone(), job, request, self.reply.clone()));
             }
             "withdraw" => {
-                let Some(item) = args.first() else { eyre::bail!("withdraw <item> [count]") };
-                let item = inventory::parse_item(item)?;
-                let count = match args.get(1) {
-                    Some(c) => c.parse::<u32>().ok().filter(|&c| (1..=2304).contains(&c)).ok_or_else(|| eyre::eyre!("count must be 1 to 2304"))?,
-                    None => {
-                        use azalea::registry::item::MaxStackSizeExt;
-                        item.max_stack_size() as u32
-                    }
-                };
+                let request = supply::parse_request(&args, true)?;
                 let job = self.new_job(command, Mode::Items);
-                tokio::spawn(supply::withdraw_job(bot.clone(), state.clone(), job, item, count, self.reply.clone()));
+                tokio::spawn(supply::withdraw_job(bot.clone(), state.clone(), job, request, self.reply.clone()));
             }
             "sort" => {
                 let job = self.new_job(command, Mode::Items);
                 tokio::spawn(inventory::sort_job(bot.clone(), state.clone(), job, self.reply.clone()));
+            }
+            "craft" => {
+                let Some(item) = args.first() else { eyre::bail!("craft <item> [count]") };
+                let item = inventory::parse_item(item)?;
+                let count = match args.get(1) {
+                    Some(c) => c.parse::<u32>().ok().filter(|c| (1..=2304).contains(c)).ok_or_else(|| eyre::eyre!("count must be 1 to 2304"))?,
+                    None => 1,
+                };
+                let job = self.new_job(command, Mode::Items);
+                self.ack(&format!("Crafting {count} {}.", craft::item_name(item)));
+                tokio::spawn(craft::craft_job(bot.clone(), state.clone(), job, item, count, self.reply.clone()));
+            }
+            "smelt" => {
+                let item = args.first().map(|a| inventory::parse_item(a)).transpose()?;
+                let count = match args.get(1) {
+                    Some(c) => Some(c.parse::<u32>().ok().filter(|c| (1..=2304).contains(c)).ok_or_else(|| eyre::eyre!("count must be 1 to 2304"))?),
+                    None => None,
+                };
+                if item.is_some_and(|i| craft::smelt_result(i).is_none()) {
+                    eyre::bail!("that doesn't smelt into anything");
+                }
+                let job = self.new_job(command, Mode::Items);
+                self.ack("Smelting.");
+                tokio::spawn(craft::smelt_job(bot.clone(), state.clone(), job, item, count, self.reply.clone()));
             }
             "build" => self.build(&args)?,
             "clear" => {
@@ -532,6 +568,12 @@ impl Order<'_> {
     }
 
     fn build(&self, args: &[&str]) -> eyre::Result<()> {
+        // `build preview <file>`; a schematic called "preview" still builds with `build preview [x y z]`.
+        let preview = args.len() >= 2
+            && args[0].eq_ignore_ascii_case("preview")
+            && !args[1].contains('=')
+            && args[1].parse::<f64>().is_err();
+        let args = if preview { &args[1..] } else { args };
         let Some(file) = args.first() else { eyre::bail!("build <file> [x y z] [rot=0|90|180|270] [mirror=none|lr|fb]") };
         let name = file.trim_end_matches(".litematic");
         if !upload::valid_name(name) {
@@ -558,6 +600,14 @@ impl Order<'_> {
             } else {
                 coords.push(*arg);
             }
+        }
+        if preview {
+            if self.once() {
+                for line in build::preview(name, transform)? {
+                    self.reply.send(self.state, &line);
+                }
+            }
+            return Ok(());
         }
         let origin = match parse_coords(&coords)? {
             Some(Coords::Xyz(x, y, z)) => BlockPos::new(x, y, z),
@@ -616,21 +666,30 @@ impl Order<'_> {
         if !self.once() {
             return Ok(());
         }
+        // `supply add [name] x y z`, `supply remove x y z|name`.
+        let (name, coords) = match args.get(1) {
+            Some(n) if supply::valid_name(n) => (Some(*n), args.get(2..).unwrap_or(&[])),
+            _ => (None, args.get(1..).unwrap_or(&[])),
+        };
         let pos = || -> eyre::Result<BlockPos> {
-            match parse_coords(&args[1..])? {
+            match parse_coords(coords)? {
                 Some(Coords::Xyz(x, y, z)) => Ok(BlockPos::new(x, y, z)),
-                _ => eyre::bail!("supply add|remove x y z"),
+                _ => eyre::bail!("supply add [name] x y z, supply remove x y z|name"),
             }
         };
         let mut chests = self.swarm.supply.lock();
         let text = match args.first().copied() {
             Some("add") => {
                 let p = pos()?;
-                chests.add(p)?;
-                format!("Supply chest added at {} {} {} ({} total).", p.x, p.y, p.z, chests.list().len())
+                chests.add(p, name)?;
+                let label = name.map_or(String::new(), |n| format!(" '{n}'"));
+                format!("Supply chest{label} added at {} {} {} ({} total).", p.x, p.y, p.z, chests.list().len())
             }
             Some("remove") => {
-                let p = pos()?;
+                let p = match name {
+                    Some(n) if coords.is_empty() => chests.find(n).ok_or_else(|| eyre::eyre!("there's no supply chest called {n}"))?,
+                    _ => pos()?,
+                };
                 if chests.remove(p)? { "Supply chest removed.".into() } else { "That wasn't a supply chest.".into() }
             }
             Some("clear") => {
@@ -638,10 +697,17 @@ impl Order<'_> {
                 "Supply chests cleared.".into()
             }
             Some("list") | None => {
-                let list: Vec<String> = chests.list().iter().map(|p| format!("{} {} {}", p.x, p.y, p.z)).collect();
-                if list.is_empty() { "No supply chests. Add one: supply add x y z".into() } else { format!("Supply chests: {}", list.join("; ")) }
+                let list: Vec<String> = chests
+                    .list()
+                    .iter()
+                    .map(|c| match &c.name {
+                        Some(n) => format!("{n} at {} {} {}", c.pos.x, c.pos.y, c.pos.z),
+                        None => format!("{} {} {}", c.pos.x, c.pos.y, c.pos.z),
+                    })
+                    .collect();
+                if list.is_empty() { "No supply chests. Add one: supply add [name] x y z".into() } else { format!("Supply chests: {}", list.join("; ")) }
             }
-            _ => eyre::bail!("supply add|remove x y z, supply list, supply clear"),
+            _ => eyre::bail!("supply add [name] x y z, supply remove x y z|name, supply list, supply clear"),
         };
         self.reply.send(self.state, &text);
         Ok(())

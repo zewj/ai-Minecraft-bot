@@ -122,7 +122,7 @@ async fn harvest_and_replant(bot: &Client, state: &State, pos: BlockPos, keep_go
         return None;
     }
     bot.look_at(pos.center());
-    bot.mine(pos).await;
+    crate::survival::mine_block(&bot, pos).await;
     // Walk onto it so the drops are picked up.
     nav::go(bot, state, nav::Target::Near(pos.center(), 0.8), nav::Opts::walk(4), keep_going).await;
     bot.wait_ticks(4).await;

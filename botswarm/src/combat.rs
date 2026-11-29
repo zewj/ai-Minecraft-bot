@@ -3,21 +3,24 @@
 use std::{sync::atomic::Ordering::SeqCst, time::Duration};
 
 use azalea::{
-    BlockPos, Vec3,
+    BlockPos, Vec3, WalkDirection,
+    block::BlockState,
     attack::TicksSinceLastAttack,
     entity::inventory::Inventory,
     ecs::prelude::*,
     entity::{
-        Dead, LocalEntity, Position,
+        Dead, EntityKindComponent, LocalEntity, Position,
         metadata::{
-            AbstractMonster, AbstractPiglin, Creaking, Creeper, Enderman, Hoglin, MagmaCube, Phantom, PiglinBrute, Slime,
-            Aggressive, Warden, ZombifiedPiglin, Skeleton, Stray, Bogged, Parched, Pillager, Witch, Blaze, Breeze, Ghast,
+            AbstractMonster, AbstractPiglin, Creaking, Creeper, Enderman, Hoglin, IsIgnited, MagmaCube, Phantom, PiglinBrute,
+            Slime, SwellDir, Aggressive, Warden, ZombifiedPiglin, Skeleton, Stray, Bogged, Parched, Pillager, Witch, Blaze,
+            Breeze, Ghast,
         },
     },
     pathfinder::{
         PathfinderOpts,
         goals::{Goal, RadiusGoal},
     },
+    physics::collision::BlockWithShape,
     prelude::*,
     protocol::{
         packets::game::{
@@ -27,7 +30,7 @@ use azalea::{
         },
     },
     registry::{
-        builtin::ItemKind,
+        builtin::{BlockKind, EntityKind, ItemKind},
         data::EnchantmentKey,
         data_registry::DataRegistryWithKey,
         item::{
@@ -39,12 +42,16 @@ use azalea::{
     },
 };
 
-use crate::{nav::clear_path, outbox::say, state::State};
+use crate::{
+    nav::clear_path,
+    outbox::say,
+    state::{Mode, State},
+};
 
 /// Mobs worth fighting. Endermen, piglins and zombified piglins are left alone: hitting one
 /// angers it (or its whole group). Creaking can't be hurt by hits and a Warden can't be beaten.
 /// Piglin brutes are always hostile, so they're added back.
-type Hostile = (
+pub(crate) type Hostile = (
     Or<(
         (
             With<AbstractMonster>,
@@ -82,7 +89,7 @@ type Ranged = (
 
 /// Skeletons shoot from about 16 blocks.
 const RANGED_RANGE: f64 = 16.;
-fn flee_below_health() -> f32 {
+pub(crate) fn flee_below_health() -> f32 {
     crate::config::get().combat.flee_below_health
 }
 const CREEPER_PANIC_RANGE: f64 = 6.;
@@ -91,22 +98,214 @@ const DANGER_RANGE: f64 = 10.;
 const SAFE_RANGE: f64 = 14.;
 const REACH: f64 = 3.5;
 const SHIELD_RANGE: f64 = 5.;
+/// A kiting bot takes on archers, creepers and heavy hitters from this far.
+pub(crate) const KITE_RANGE: f64 = 12.;
+
+/// How a mob fights, which decides how to fight it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MobClass {
+    Melee,
+    /// Shoots or casts from a distance: close in fast, dodging.
+    Ranged,
+    /// Explodes: hit it, then get clear before it blows.
+    Creeper,
+    /// Hits hard up close: strike when the sword is charged, back off while it recharges.
+    Brute,
+}
+
+pub(crate) fn mob_class(kind: EntityKind) -> MobClass {
+    match kind {
+        EntityKind::Skeleton
+        | EntityKind::Stray
+        | EntityKind::Bogged
+        | EntityKind::Parched
+        | EntityKind::Pillager
+        | EntityKind::Witch
+        | EntityKind::Blaze
+        | EntityKind::Breeze
+        | EntityKind::Evoker
+        | EntityKind::Illusioner => MobClass::Ranged,
+        EntityKind::Creeper => MobClass::Creeper,
+        EntityKind::Vindicator | EntityKind::Ravager | EntityKind::PiglinBrute | EntityKind::Hoglin | EntityKind::Zoglin => MobClass::Brute,
+        _ => MobClass::Melee,
+    }
+}
+
+/// What a kiting bot does this tick.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Tactic {
+    /// Stand and fight: hit when charged, shield up while recharging.
+    Attack,
+    Approach,
+    /// Approach weaving left and right, so arrows and fireballs miss.
+    Zigzag,
+    /// Sidestep in reach while the sword recharges.
+    Strafe,
+    /// Back away.
+    Retreat,
+    /// Stay put behind the shield.
+    Hold,
+}
+
+pub(crate) fn kite_tactic(class: MobClass, dist: f64, fusing: bool, ready: bool) -> Tactic {
+    let in_reach = dist < REACH;
+    match class {
+        MobClass::Creeper if fusing => Tactic::Retreat,
+        MobClass::Creeper | MobClass::Brute => match (ready, in_reach) {
+            (true, true) => Tactic::Attack,
+            (true, false) => Tactic::Approach,
+            (false, _) if dist < 4.5 => Tactic::Retreat,
+            (false, _) => Tactic::Hold,
+        },
+        MobClass::Ranged => match (ready, in_reach) {
+            (true, true) => Tactic::Attack,
+            (false, true) => Tactic::Strafe,
+            (_, false) => Tactic::Zigzag,
+        },
+        MobClass::Melee if in_reach => Tactic::Attack,
+        MobClass::Melee => Tactic::Hold,
+    }
+}
+
+fn creeper_fusing(creeper: &azalea::EntityRef) -> bool {
+    creeper.get_component::<SwellDir>().is_some_and(|s| **s > 0) || creeper.get_component::<IsIgnited>().is_some_and(|i| **i)
+}
+
+/// Kiting moves the bot itself, so only when nothing else is steering it: idle or guarding,
+/// not mining, and (checked by the caller) not following a path.
+fn kite_allowed(bot: &Client, state: &State) -> bool {
+    crate::config::get().combat.kite && matches!(state.mode(), Mode::Idle | Mode::Guard) && !bot.is_mining()
+}
+
+/// Present while `survive` walks the bot around a fight, so it knows to stop the walk after.
+#[derive(Component)]
+struct Kiting;
+
+fn steer(bot: &Client, dir: Option<WalkDirection>) {
+    let kiting = bot.component::<Kiting>().is_ok();
+    match dir {
+        Some(dir) => {
+            if !kiting {
+                bot.ecs.write().entity_mut(bot.entity).insert(Kiting);
+            }
+            bot.walk(dir);
+        }
+        None if kiting => {
+            bot.walk(WalkDirection::None);
+            bot.ecs.write().entity_mut(bot.entity).remove::<Kiting>();
+        }
+        None => {}
+    }
+}
+
+/// What a block means for a step onto it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Ground {
+    Open,
+    Solid,
+    Water,
+    /// Lava, fire, cactus, unloaded chunks and the like.
+    Hazard,
+}
+
+fn ground_of(state: Option<BlockState>) -> Ground {
+    let Some(state) = state else { return Ground::Hazard };
+    match BlockKind::from(state) {
+        BlockKind::Lava
+        | BlockKind::Fire
+        | BlockKind::SoulFire
+        | BlockKind::MagmaBlock
+        | BlockKind::Cactus
+        | BlockKind::SweetBerryBush
+        | BlockKind::PowderSnow
+        | BlockKind::Campfire
+        | BlockKind::SoulCampfire
+        | BlockKind::WitherRose
+        | BlockKind::PointedDripstone
+        | BlockKind::Cobweb => Ground::Hazard,
+        BlockKind::Water | BlockKind::BubbleColumn => Ground::Water,
+        _ if state.is_collision_shape_empty() => Ground::Open,
+        _ => Ground::Solid,
+    }
+}
+
+/// Whether a column (head, feet, then three blocks below) is a safe place to step: nothing
+/// harmful where the bot would be, room to stand, and ground (or water) within a short drop.
+fn column_safe(cells: [Ground; 5]) -> bool {
+    let [head, feet, below @ ..] = cells;
+    if [head, feet, below[0]].contains(&Ground::Hazard) || head == Ground::Solid || feet == Ground::Solid {
+        return false;
+    }
+    for cell in below {
+        match cell {
+            Ground::Solid | Ground::Water => return true,
+            Ground::Hazard => return false,
+            Ground::Open => {}
+        }
+    }
+    false
+}
+
+/// The horizontal direction (x, z) a walk direction moves in, for a bot facing `yaw` degrees.
+fn walk_vector(yaw: f32, dir: WalkDirection) -> (f64, f64) {
+    let yaw = (yaw as f64).to_radians();
+    let forward = (-yaw.sin(), yaw.cos());
+    let left = (yaw.cos(), yaw.sin());
+    let (f, l) = match dir {
+        WalkDirection::None => (0., 0.),
+        WalkDirection::Forward => (1., 0.),
+        WalkDirection::Backward => (-1., 0.),
+        WalkDirection::Left => (0., 1.),
+        WalkDirection::Right => (0., -1.),
+        WalkDirection::ForwardLeft => (1., 1.),
+        WalkDirection::ForwardRight => (1., -1.),
+        WalkDirection::BackwardLeft => (-1., 1.),
+        WalkDirection::BackwardRight => (-1., -1.),
+    };
+    let (x, z) = (forward.0 * f + left.0 * l, forward.1 * f + left.1 * l);
+    let len = (x * x + z * z).sqrt();
+    if len == 0. { (0., 0.) } else { (x / len, z / len) }
+}
+
+/// Whether walking this way for the next block and a half stays clear of lava, fire and drops.
+fn step_is_safe(bot: &Client, dir: WalkDirection) -> bool {
+    let (Ok(me), Ok(look), Ok(world)) = (bot.position(), bot.direction(), bot.world()) else { return false };
+    let (dx, dz) = walk_vector(look.y_rot(), dir);
+    let world = world.read();
+    let feet_y = (me.y + 0.01).floor() as i32;
+    [0.8, 1.6].iter().all(|d| {
+        let (x, z) = ((me.x + dx * d).floor() as i32, (me.z + dz * d).floor() as i32);
+        let at = |dy: i32| ground_of(world.get_block_state(BlockPos::new(x, feet_y + dy, z)));
+        column_safe([at(1), at(0), at(-1), at(-2), at(-3)])
+    })
+}
 
 /// Runs every tick.
 pub fn survive(bot: &Client, state: &State, tick: u64) -> eyre::Result<()> {
+    let walk = fight(bot, state, tick);
+    steer(bot, walk.as_ref().ok().copied().flatten());
+    walk.map(|_| ())
+}
+
+/// Fight, flee or stand guard. Returns the way to walk this tick when kiting.
+fn fight(bot: &Client, state: &State, tick: u64) -> eyre::Result<Option<WalkDirection>> {
     // Creative players can't be hurt by mobs, and a flying bot would only fight its route.
     if crate::gamemode::creative(bot) || crate::fly::is_flying(bot) {
         state.fleeing.store(false, SeqCst);
-        return Ok(());
+        return Ok(None);
     }
     let me = bot.position()?;
     let health = bot.health()?;
     if health <= 0. {
         state.fleeing.store(false, SeqCst);
         state.blocking.store(false, SeqCst);
-        return Ok(());
+        return Ok(None);
     }
     let hostile_within = |range: f64| bot.nearest_entity_by::<&Position, Hostile>(move |p: &Position| me.distance_to(**p) < range);
+    if tick.is_multiple_of(5) {
+        let fighting = hostile_within(SHIELD_RANGE + 1.)?.is_some();
+        crate::survival::use_potion_if_needed(bot, state, fighting);
+    }
     let creeper = bot.nearest_entity_by::<&Position, (With<Creeper>, Without<Dead>)>(|p: &Position| {
         me.distance_to(**p) < CREEPER_PANIC_RANGE
     })?;
@@ -114,6 +313,9 @@ pub fn survive(bot: &Client, state: &State, tick: u64) -> eyre::Result<()> {
         |range: f64| bot.nearest_entity_by::<&Position, Ranged>(move |p: &Position| me.distance_to(**p) < range);
     let equipped = well_equipped(bot);
     let hurt = health <= flee_below_health();
+    let kite = kite_allowed(bot, state) && equipped && !hurt;
+    // A kiting bot takes on a creeper that isn't fusing yet; a fusing one is run from.
+    let creeper = creeper.filter(|c| !kite || creeper_fusing(c));
     let is_creeper = creeper.is_some();
     let (danger, reason) = match creeper {
         Some(c) => (Some(c), "Creeper! Backing off."),
@@ -153,7 +355,7 @@ pub fn survive(bot: &Client, state: &State, tick: u64) -> eyre::Result<()> {
     {
         state.fleeing.store(false, SeqCst);
         // A job picks its own route back up; an idle bot just stops running.
-        if state.mode() == crate::state::Mode::Idle {
+        if state.mode() == Mode::Idle {
             clear_path(bot);
         }
     }
@@ -162,9 +364,18 @@ pub fn survive(bot: &Client, state: &State, tick: u64) -> eyre::Result<()> {
     // means fighting back is the only option left, even when hurt.
     if state.fleeing.load(SeqCst) && bot.is_executing_path() {
         release_shield(bot, state);
-        return Ok(());
+        return Ok(None);
     }
-    let Some(enemy) = hostile_within(SHIELD_RANGE)? else {
+    let moving = kite && !state.fleeing.load(SeqCst) && !bot.is_executing_path();
+    let enemy = if moving {
+        bot.nearest_entity_by::<(&Position, &EntityKindComponent), Hostile>(move |(p, kind): (&Position, &EntityKindComponent)| {
+            let d = me.distance_to(**p);
+            d < SHIELD_RANGE || (d < KITE_RANGE && mob_class(**kind) != MobClass::Melee)
+        })?
+    } else {
+        hostile_within(SHIELD_RANGE)?
+    };
+    let Some(enemy) = enemy else {
         // Nothing close, but an archer is drawing on us: face it with the shield up to block arrows.
         // Only while standing still (turning would steer a walk off course), only when geared up
         // (a raised shield blocks eating and putting on armor), and only while it's actually
@@ -186,26 +397,59 @@ pub fn survive(bot: &Client, state: &State, tick: u64) -> eyre::Result<()> {
                 release_shield(bot, state);
             }
         }
-        return Ok(());
+        return Ok(None);
     };
     // Let the other bots know there's a fight here.
     let swarm = bot.resource::<crate::state::SwarmState>();
     if !swarm.solo() {
         swarm.under_attack.lock().insert(bot.username(), (me, std::time::Instant::now()));
     }
-    let in_reach = enemy.position().is_ok_and(|p| me.distance_to(p) < REACH);
+    let enemy_pos = enemy.position()?;
+    let dist = me.distance_to(enemy_pos);
+    let in_reach = dist < REACH;
     if !in_reach {
         // Start the next crit attempt fresh, not with jumps left over from an earlier fight.
         state.crit_jumps.store(0, SeqCst);
     }
 
+    if moving {
+        let class = enemy.kind().map_or(MobClass::Melee, mob_class);
+        let mut tactic = kite_tactic(class, dist, creeper_fusing(&enemy), !bot.has_attack_cooldown());
+        // Walking can't reach a blaze overhead or a skeleton on a ledge.
+        if matches!(tactic, Tactic::Approach | Tactic::Zigzag) && (enemy_pos.y - me.y).abs() > 2.5 {
+            tactic = Tactic::Hold;
+        }
+        if tactic != Tactic::Attack {
+            enemy.look_at()?;
+            // Weave every 8 ticks, sidestep every 20.
+            let (weave, side) = (tick / 8 % 2 == 0, tick / 20 % 2 == 0);
+            let options: &[WalkDirection] = match tactic {
+                Tactic::Approach => &[WalkDirection::Forward],
+                Tactic::Zigzag if weave => &[WalkDirection::ForwardLeft, WalkDirection::Forward],
+                Tactic::Zigzag => &[WalkDirection::ForwardRight, WalkDirection::Forward],
+                Tactic::Strafe if side => &[WalkDirection::Left, WalkDirection::Right],
+                Tactic::Strafe => &[WalkDirection::Right, WalkDirection::Left],
+                Tactic::Retreat => &[WalkDirection::Backward, WalkDirection::BackwardLeft, WalkDirection::BackwardRight],
+                Tactic::Hold | Tactic::Attack => &[],
+            };
+            let dir = options.iter().copied().find(|&d| step_is_safe(bot, d));
+            // Blocking slows a walk to a crawl, so the shield only goes up when standing.
+            if dir.is_some() {
+                release_shield(bot, state);
+            } else {
+                raise_shield(bot, state);
+            }
+            return Ok(dir);
+        }
+    }
+
     if bot.has_attack_cooldown() || !in_reach {
         raise_shield(bot, state);
-        return Ok(());
+        return Ok(None);
     }
     // Can't swing while blocking; drop the shield this tick and hit on the next.
     if release_shield(bot, state) {
-        return Ok(());
+        return Ok(None);
     }
     // Switching items mid-bite cancels eating, and mid-mine wastes the log.
     if !state.eating.load(SeqCst) && !bot.is_mining() && equip_best_weapon(bot) {
@@ -213,15 +457,15 @@ pub fn survive(bot: &Client, state: &State, tick: u64) -> eyre::Result<()> {
         if let Some(mut ticks) = bot.ecs.write().get_mut::<TicksSinceLastAttack>(bot.entity) {
             ticks.0 = 0;
         }
-        return Ok(());
+        return Ok(None);
     }
     enemy.look_at()?;
     if !ready_for_crit(bot, state) {
-        return Ok(());
+        return Ok(None);
     }
     state.crit_jumps.store(0, SeqCst);
     enemy.attack();
-    Ok(())
+    Ok(None)
 }
 
 /// An idle, armed bot goes to help another bot that's fighting nearby; once there, `survive`
@@ -324,7 +568,7 @@ impl Goal for HorizontalRadiusGoal {
 }
 
 /// Geared up enough to pick fights: a sword in the hotbar and at least two armor pieces on.
-fn well_equipped(bot: &Client) -> bool {
+pub(crate) fn well_equipped(bot: &Client) -> bool {
     let Some(menu) = player_menu(bot) else { return false };
     let slots = menu.slots();
     let has_sword = slots[menu.hotbar_slots_range()].iter().any(|i| SWORDS.contains(&i.kind()));
@@ -365,7 +609,7 @@ fn raise_shield(bot: &Client, state: &State) {
 }
 
 /// Returns true if the shield was up.
-fn release_shield(bot: &Client, state: &State) -> bool {
+pub(crate) fn release_shield(bot: &Client, state: &State) -> bool {
     if !state.blocking.swap(false, SeqCst) {
         return false;
     }
@@ -415,12 +659,13 @@ fn armor_score(item: &ItemStack, slot: EquipmentSlot, registries: &RegistryHolde
     Some(score)
 }
 
-/// Wear the best armor it has, and keep a totem (or else a shield) in the off-hand.
-/// Called every couple of seconds while the bot isn't busy.
+/// Wear the best armor it has, keep a totem (or else a shield) in the off-hand, and repair
+/// worn armor when that's turned on. Called every couple of seconds while the bot isn't busy.
 pub fn manage_gear(bot: &Client, state: &State) {
     if state.eating.load(SeqCst) || state.blocking.load(SeqCst) || bot.is_mining() {
         return;
     }
+    crate::survival::repair_armor_if_needed(bot, state);
     let Some(menu) = player_menu(bot) else { return };
     let slots = menu.slots();
     let inventory = 9..=44;
@@ -525,4 +770,70 @@ fn tools_to_hotbar(bot: &Client) -> bool {
         return swap_slots(bot, stored, target);
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn combat_mob_classes() {
+        assert_eq!(mob_class(EntityKind::Skeleton), MobClass::Ranged);
+        assert_eq!(mob_class(EntityKind::Evoker), MobClass::Ranged);
+        assert_eq!(mob_class(EntityKind::Creeper), MobClass::Creeper);
+        assert_eq!(mob_class(EntityKind::Vindicator), MobClass::Brute);
+        assert_eq!(mob_class(EntityKind::Zombie), MobClass::Melee);
+    }
+
+    #[test]
+    fn combat_kite_distance_bands() {
+        use MobClass::*;
+        // Archers: rush in weaving, hit when charged, sidestep while recharging.
+        assert_eq!(kite_tactic(Ranged, 10., false, true), Tactic::Zigzag);
+        assert_eq!(kite_tactic(Ranged, 10., false, false), Tactic::Zigzag);
+        assert_eq!(kite_tactic(Ranged, 3., false, true), Tactic::Attack);
+        assert_eq!(kite_tactic(Ranged, 3., false, false), Tactic::Strafe);
+        // Creepers: a fusing one is always backed away from, near or far.
+        assert_eq!(kite_tactic(Creeper, 2., true, true), Tactic::Retreat);
+        assert_eq!(kite_tactic(Creeper, 9., true, true), Tactic::Retreat);
+        assert_eq!(kite_tactic(Creeper, 3., false, true), Tactic::Attack);
+        assert_eq!(kite_tactic(Creeper, 8., false, true), Tactic::Approach);
+        assert_eq!(kite_tactic(Creeper, 3., false, false), Tactic::Retreat);
+        assert_eq!(kite_tactic(Creeper, 6., false, false), Tactic::Hold);
+        // Heavy hitters: in when charged, out while not.
+        assert_eq!(kite_tactic(Brute, 3., false, true), Tactic::Attack);
+        assert_eq!(kite_tactic(Brute, 2., false, false), Tactic::Retreat);
+        assert_eq!(kite_tactic(Brute, 6., false, true), Tactic::Approach);
+        // Ordinary mobs come to the bot.
+        assert_eq!(kite_tactic(Melee, 4.5, false, true), Tactic::Hold);
+        assert_eq!(kite_tactic(Melee, 2., false, false), Tactic::Attack);
+    }
+
+    #[test]
+    fn combat_kiting_avoids_lava_and_drops() {
+        use Ground::*;
+        assert!(column_safe([Open, Open, Solid, Solid, Solid]));
+        // A two-block drop is fine, a cliff isn't.
+        assert!(column_safe([Open, Open, Open, Open, Solid]));
+        assert!(!column_safe([Open, Open, Open, Open, Open]));
+        // Lava underfoot, or at the bottom of a short drop.
+        assert!(!column_safe([Open, Open, Hazard, Solid, Solid]));
+        assert!(!column_safe([Open, Open, Open, Hazard, Solid]));
+        // A wall in the way, or water to land in.
+        assert!(!column_safe([Open, Solid, Solid, Solid, Solid]));
+        assert!(column_safe([Open, Open, Open, Water, Solid]));
+    }
+
+    #[test]
+    fn combat_walk_vectors() {
+        let close = |(x, z): (f64, f64), (ex, ez): (f64, f64)| (x - ex).abs() < 1e-9 && (z - ez).abs() < 1e-9;
+        // Facing south (+z): forward is +z, left is +x (east).
+        assert!(close(walk_vector(0., WalkDirection::Forward), (0., 1.)));
+        assert!(close(walk_vector(0., WalkDirection::Left), (1., 0.)));
+        assert!(close(walk_vector(0., WalkDirection::Backward), (0., -1.)));
+        // Facing west (-x).
+        assert!(close(walk_vector(90., WalkDirection::Forward), (-1., 0.)));
+        let h = std::f64::consts::FRAC_1_SQRT_2;
+        assert!(close(walk_vector(0., WalkDirection::ForwardRight), (-h, h)));
+    }
 }

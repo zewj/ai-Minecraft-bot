@@ -26,17 +26,23 @@ Everything travels through normal Minecraft chat, so it works on any server with
 | `mine stairs y=<level>` | any | Dig a safe 1-wide staircase down or up to that height, in the direction the bot faces |
 | `chop` | any | Same as `mine logs` |
 | `farm [radius]` | any | Harvest ripe crops (wheat, carrots, potatoes, beetroots, nether wart) within `radius` blocks (default 16, at most 48) of where the order was given, and replant them. Keeps going until `stop`. |
+| `guard [radius] [x y z]` | any | Stay within `radius` (default 12, 2 to 32) of x y z (default: the sender, else the bot) and fight hostile mobs that enter the area, picking up their drops, until another order. Remembered as `guard r x y z` for reconnects. |
 | `give [player]` | any | Walk to the player (default: the sender) and throw them everything that isn't gear or food |
-| `deposit [item] [count]` | any | Put items into the supply chests, nearest first. No item: everything that isn't gear or food. With an item: that item, up to `count` (default all). |
-| `withdraw <item> [count]` | any | Take up to `count` (default one stack, at most 2304) of an item from the supply chests |
+| `deposit [item] [count] [in <chest>]` | any | Put items into the supply chests, nearest first, or into the named chest. No item: everything that isn't gear or food. With an item: that item, up to `count` (default all). |
+| `deposit all [except <kinds>] [in <chest>]` | any | Everything in the inventory, or everything except the comma-separated kinds `gear` (tools, weapons, armor, shield, totem, torches), `food`, `tools`, `blocks`, e.g. `deposit all except gear,food` |
+| `withdraw <item> [count\|all] [from <chest>]` | any | Take up to `count` (default one stack, at most 2304; `all`: as much as fits) of an item from the supply chests |
+| `withdraw all [from <chest>]` | any | Take everything from the supply chests (or the named one) until the inventory is full |
 | `sort` | any | Sort the 27 storage slots: merge partial stacks, then gear, food, blocks, everything else, by name. The hotbar is not touched. |
+| `craft <item> [count]` | any | Craft `count` (default 1, rounded up to whole crafts) of an item from the built-in recipe table: planks, sticks, crafting table, furnace, smoker, blast furnace, chest, torch, ladder, bowl, wooden to diamond tools and swords, shield, bucket, shears, flint and steel, iron armor and bars, bread, stone bricks, stone slabs and stairs, glass panes, lantern. Intermediates are crafted on the way; missing ingredients come from the supply chests. |
+| `smelt [item] [count]` | any | Smelt `count` of an item (default all; a stack from the supply chests if the bot has none). Bare `smelt` cooks the ores, raw metal, raw food, sand, clay and wet sponges in the inventory, not building blocks. |
 | `build <file> [x y z] [rot=0\|90\|180\|270] [mirror=none\|lr\|fb]` | any | Build `schematics/<file>.litematic` with its origin at x y z (default: the sender's feet). `rot` is clockwise, and `mirror` applies before rotation, the same as Litematica's placement. Every bot that receives the command helps. |
 | `clear x1 y1 z1 x2 y2 z2` | any | Dig out everything in the box |
 | `resume` | any | Start the saved builds again. Builds are saved to `jobs.txt` until they finish, so they survive `stop`, crashes and restarts. With `auto_resume` in botswarm.toml, a restart picks them up by itself. |
 | `resume clear` | any | Forget every saved build |
-| `buildinfo` | any | Progress of each running build: blocks done, still to dig, place and adjust, floating and not-yet-loaded blocks, the current layer, speed in blocks per minute with a rough time left, materials still needed, and failure reasons, including a few blocks it gave up on |
+| `buildinfo` | any | Progress of each running build: blocks done, still to dig, place, adjust and pour, blocks waiting on others, floating and not-yet-loaded blocks, the current layer, speed in blocks per minute with a rough time left, materials still needed, skipped blocks, and failure reasons, including a few blocks it gave up on |
+| `build preview <file> [rot=..] [mirror=..]` | any | The leader reports the schematic's size, block count, materials (in stacks and shulker boxes), unknown blocks, what survival would need (scaffolding spots, falling blocks, liquids) and a rough one-bot build time for creative and survival. Starts nothing. |
 | `creative auto\|on\|off` | any | Creative behaviour: `auto` follows the server's gamemode, `on` and `off` force it. In creative the bots fly, conjure any block, place against air and skip scaffolding, restocking, eating and fleeing. |
-| `supply add x y z` / `supply remove x y z` / `supply list` / `supply clear` | any | Chests the builder restocks from, miners drop loot into, and `deposit`/`withdraw` use |
+| `supply add [name] x y z` / `supply remove x y z\|name` / `supply list` / `supply clear` | any | Chests the builder restocks from, miners drop loot into, and `deposit`/`withdraw` use. Names are letters, digits, `-` and `_` (not a number), up to 24 characters; adding a name already in use moves it to the new chest. |
 | `materials <file>` | any | Material list of a schematic |
 | `schematics` | any | List the schematic files the bots have |
 | `bots` | any | The leader replies with the bot names and the sender's role |
@@ -52,10 +58,13 @@ All replies are whispered to the sender.
 
 ```
 @bc bots role=<owner|user> names=<bot1>,<bot2>,...
-@bc st <bot> mode=<idle|follow|goto|mine|build|farm|give|flee> gm=<survival|creative|adventure|spectator> nav=<ok|stuck|flying> hp=<0-20> food=<0-20> pos=<x>,<y>,<z> | <free text: what it is doing / progress>
+@bc st <bot> mode=<idle|follow|goto|mine|build|farm|give|items|guard|flee> gm=<survival|creative|adventure|spectator> beh=<creative|survival> nav=<ok|stuck|flying> hp=<0-20> food=<0-20> pos=<x>,<y>,<z> [bpm=<n>] [eta=<seconds>] | <free text: what it is doing / progress>
 ```
 
-`gm` and `nav` were added in v2. Readers must accept lines without them (from v1 bots) and ignore unknown `key=value` pairs before the ` | `.
+- `beh` is the behaviour the bot is using. It differs from `gm` when `creative on|off` forces it.
+- `bpm` (blocks per minute) and `eta` (seconds left, rounded down) are only present while the job can measure them: builds, and mining with a count, tunnels and stairs.
+
+`gm` and `nav` were added in v2, `beh`, `bpm` and `eta` in v3. Readers must accept lines without them and ignore unknown `key=value` pairs before the ` | `.
 
 ```
 @bc msg <free text>                      general reply or error, show it in the log

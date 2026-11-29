@@ -3,8 +3,17 @@
 //! Every bot on the job repeatedly picks the most useful task near it:
 //! 1. dig out blocks that don't belong (or came out facing the wrong way), top down, so
 //!    nothing falls on anyone;
-//! 2. place missing blocks bottom up, solid blocks before torches and buttons that hang on them;
-//! 3. flip trapdoors, repeaters and comparators into the right setting.
+//! 2. place missing blocks bottom up, each after whatever it rests on or hangs from (torches
+//!    after their wall, sand after the block under it, redstone after the pistons it could
+//!    fire, the second chest of a double chest after the first);
+//! 3. flip trapdoors, repeaters, comparators and levers into the right setting;
+//! 4. pour planned water and lava sources (and waterlog blocks) with buckets, if the bot has
+//!    them.
+//!
+//! A block next to water or lava is only dug out once nothing floods in: the planned block
+//! holding the liquid back goes in first, liquid outside the plan gets a plug of throwaway
+//! blocks (when the spot is to stay empty), or the planned block goes straight back in.
+//! Sand and gravel the plan leaves floating would just fall, so they're skipped.
 //!
 //! The whole plan is scanned at most about once a second into a shared candidate list;
 //! each bot then takes the best candidate it can do. Among equally urgent tasks it takes the
@@ -19,14 +28,19 @@
 //! In survival, blocks with nothing to place against get a temporary column of scaffolding,
 //! dug out again at the end (it's recorded in jobs.scaffold, so a build resumed after a
 //! restart still takes it down), and missing materials come from supply chests (one trip
-//! fetches everything still short). In creative, materials appear on demand, the bots fly,
-//! and floating blocks are placed against thin air, so there's no scaffolding.
+//! fetches everything still short; when the inventory fills up, whatever the rest of the
+//! build doesn't need goes into them first). In creative, materials appear on demand, the
+//! bots fly, and floating blocks are placed against thin air, so there's no scaffolding.
 //!
 //! - [`classify`]: block categories
+//! - [`order`]: what each block needs, and what has to be in place before it
 //! - [`progress`]: speed, time left, the layer in progress
+//! - [`preview`]: `build preview`: what a schematic takes, before building it
 //! - [`worker`]: what one bot does with its tasks
 
 mod classify;
+mod order;
+mod preview;
 mod progress;
 mod worker;
 
@@ -36,9 +50,11 @@ use std::{
 };
 
 use azalea::{BlockPos, Vec3, block::BlockState, physics::collision::BlockWithShape, registry::builtin::ItemKind, world::World};
-use classify::{THROWAWAY, auto_block, clearable, is_air, is_scaffold, item_for, replaceable, scaffold_column, scaffold_state};
+use classify::{THROWAWAY, clearable, is_air, is_scaffold, item_for, replaceable, scaffold_column, scaffold_state};
+use order::{Need, falls, flood_sources, free_below, is_fluid, is_piston, near_piston, need, powers, waits_for};
 use parking_lot::Mutex;
 use progress::{Rate, combined, current_layer, short_duration, time_left};
+pub use preview::preview;
 pub use worker::{hold, run};
 
 use crate::{config, jobs, place};
@@ -64,6 +80,8 @@ pub struct Build {
     /// The canonical command that started it (also its key in jobs.txt).
     pub key: String,
     plan: Vec<(BlockPos, BlockState)>,
+    /// Plan index per position.
+    index: HashMap<BlockPos, usize>,
     /// Plan blocks per layer (y).
     layers: HashMap<i32, usize>,
     inner: Mutex<Inner>,
@@ -73,13 +91,18 @@ pub struct Build {
 enum Key {
     Plan(usize),
     Scaffold(BlockPos),
+    /// A throwaway block keeping liquid outside the plan out of a spot being dug. It stays.
+    Plug(BlockPos),
 }
 
 #[derive(Clone, Copy, Debug)]
 enum Kind {
-    Mine,
+    /// Dig out; with liquid next to it, put `refill` (the planned block and its item) straight
+    /// back in.
+    Mine { refill: Option<(BlockState, ItemKind)> },
     Place { target: BlockState, item: ItemKind, supported: bool },
     Toggle,
+    Pour { bucket: ItemKind, into: bool },
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -94,9 +117,11 @@ struct Candidate {
 
 #[derive(Debug)]
 enum Task {
-    Mine(Key, BlockPos),
+    Mine(Key, BlockPos, Option<(BlockState, ItemKind)>),
     Place(Key, BlockPos, BlockState, ItemKind),
     Toggle(Key, BlockPos),
+    /// Empty a bucket there (into the block itself, if `into`).
+    Pour(Key, BlockPos, ItemKind, bool),
     /// Go toward a part of the build that isn't loaded yet.
     Travel(BlockPos),
     /// Get materials from supply chests.
@@ -129,7 +154,13 @@ struct Stats {
     to_dig: usize,
     to_place: usize,
     to_toggle: usize,
+    /// Water and lava sources to pour, and blocks to waterlog.
+    to_pour: usize,
     floating: usize,
+    /// Blocks waiting for another one first (what they rest on, a piston, liquid held back).
+    waiting: usize,
+    /// Sand, gravel and the like with nothing under them in the plan: they'd only fall.
+    would_fall: usize,
     unloaded: usize,
     layer: Option<Layer>,
 }
@@ -137,7 +168,7 @@ struct Stats {
 impl Stats {
     /// Blocks still needing a bot (not counting parts that aren't loaded).
     fn left(&self) -> usize {
-        self.to_dig + self.to_place + self.to_toggle
+        self.to_dig + self.to_place + self.to_toggle + self.to_pour
     }
 }
 
@@ -179,6 +210,10 @@ struct Inner {
     finished: bool,
     last_reported_pct: u32,
     last_missing_report: Option<Instant>,
+    /// Something got done while blocks were waiting on others: rescan soon to free them.
+    rescan_soon: bool,
+    /// Liquid tasks no bot could do at the last look, for want of a bucket.
+    no_bucket: usize,
 }
 
 impl Build {
@@ -194,10 +229,12 @@ impl Build {
         if !scaffold.is_empty() {
             tracing::info!(build = %name, blocks = scaffold.len(), "picking up scaffolding from before");
         }
+        let index = plan.iter().enumerate().map(|(i, (pos, _))| (*pos, i)).collect();
         Build {
             name,
             key,
             plan,
+            index,
             layers,
             inner: Mutex::new(Inner {
                 remaining,
@@ -217,6 +254,8 @@ impl Build {
                 finished: false,
                 last_reported_pct: 0,
                 last_missing_report: None,
+                rescan_soon: false,
+                no_bucket: 0,
             }),
         }
     }
@@ -256,6 +295,24 @@ impl Build {
         time_left(inner.stats.left(), speed)
     }
 
+    /// The speed and time left, for status lines and the mod's overlay.
+    pub fn rate(&self) -> Option<crate::state::Rate> {
+        let inner = self.inner.lock();
+        let now = Instant::now();
+        let per_min = combined(inner.placed.per_minute(now), inner.mined.per_minute(now))?;
+        Some(crate::state::Rate { per_min, eta: time_left(inner.stats.left(), per_min) })
+    }
+
+    /// Items the rest of the build still uses: what's left to place, and buckets for liquids.
+    /// `None` before the first scan.
+    fn needed_items(&self) -> Option<HashSet<ItemKind>> {
+        let inner = self.inner.lock();
+        let scan = inner.scan.as_ref()?;
+        let mut items: HashSet<ItemKind> = scan.needed.keys().copied().collect();
+        items.extend([ItemKind::WaterBucket, ItemKind::LavaBucket, ItemKind::Bucket]);
+        Some(items)
+    }
+
     /// For `status`: "building house 1234/5000 (24%) ~12m left".
     fn activity(&self) -> String {
         let eta = self.eta().map(|d| format!(" ~{} left", short_duration(d))).unwrap_or_default();
@@ -293,16 +350,19 @@ impl Build {
                 scan.candidates.retain(|c| !keys.contains(&c.key));
             }
         }
+        if inner.stats.waiting > 0 {
+            inner.rescan_soon = true;
+        }
     }
 
-    /// Whether the block for this task is already right in the world.
+    /// Whether the block for this task is already right in the world (waterlogging included).
     fn matches_now(&self, key: Key, world: &World) -> bool {
         match key {
             Key::Plan(i) => {
                 let (pos, target) = self.plan[i];
-                world.get_block_state(pos).is_some_and(|s| place::matches(s, target))
+                world.get_block_state(pos).is_some_and(|s| need(s, target) == Need::Done)
             }
-            Key::Scaffold(_) => true,
+            Key::Scaffold(_) | Key::Plug(_) => true,
         }
     }
 
@@ -338,7 +398,8 @@ impl Build {
         }
     }
 
-    /// Scan the plan: drop finished blocks and list everything workable.
+    /// Scan the plan: drop finished blocks and list everything workable. Blocks that have to
+    /// wait for another one aren't listed until that one is in.
     fn scan(&self, inner: &mut Inner, world: &World) {
         let mut done = HashSet::new();
         let mut candidates = Vec::new();
@@ -346,11 +407,12 @@ impl Build {
         let mut unsupported = Vec::new();
         let mut unloaded = Vec::new();
         let mut stats = Stats::default();
+        inner.rescan_soon = false;
         // Blocks still needing work per layer, for the layer-in-progress report.
         let (mut dig_layers, mut place_layers): (HashMap<i32, usize>, HashMap<i32, usize>) = Default::default();
+        let mut work: Vec<(usize, Need)> = Vec::new();
         for &i in &inner.remaining {
             let (pos, target) = self.plan[i];
-            let key = Key::Plan(i);
             let Some(current) = world.get_block_state(pos) else {
                 stats.unloaded += 1;
                 if unloaded.len() < UNLOADED_SAMPLE {
@@ -358,51 +420,115 @@ impl Build {
                 }
                 continue;
             };
-            let target_air = is_air(target);
             // Scaffolding stays until nothing needs it.
-            if target_air && inner.scaffold.contains(&pos) {
+            if is_air(target) && inner.scaffold.contains(&pos) {
                 continue;
             }
-            if place::matches(current, target) || (target_air && !clearable(current)) || auto_block(target) {
-                done.insert(i);
-                continue;
+            match need(current, target) {
+                Need::Done => {
+                    done.insert(i);
+                }
+                n => work.push((i, n)),
             }
-            if !target_air && place::needs_toggle(current, target) {
-                stats.to_toggle += 1;
-                *place_layers.entry(pos.y).or_default() += 1;
-                candidates.push(Candidate { key, pos, kind: Kind::Toggle, class: 2, order: 0 });
-                continue;
+        }
+        // Blocks still to be placed: others may have to wait for them.
+        let will_place = |i: usize, n: Need| {
+            let target = self.plan[i].1;
+            n == Need::Place || (n == Need::Dig && !is_air(target) && item_for(target).is_some())
+        };
+        let pending: HashSet<BlockPos> = work.iter().filter(|&&(i, n)| will_place(i, n)).map(|&(i, _)| self.plan[i].0).collect();
+        let pistons: HashSet<BlockPos> =
+            work.iter().filter(|&&(i, n)| will_place(i, n) && is_piston(self.plan[i].1)).map(|&(i, _)| self.plan[i].0).collect();
+        let plan_at = |p: BlockPos| self.index.get(&p).map(|&j| self.plan[j].1);
+        let mut plugs: HashSet<BlockPos> = HashSet::new();
+        for (i, n) in work {
+            let (pos, target) = self.plan[i];
+            let key = Key::Plan(i);
+            match n {
+                Need::Done => {}
+                Need::Toggle => {
+                    stats.to_toggle += 1;
+                    *place_layers.entry(pos.y).or_default() += 1;
+                    candidates.push(Candidate { key, pos, kind: Kind::Toggle, class: 2, order: 0 });
+                }
+                Need::Pour { bucket, into } => {
+                    // Last of all, bottom up, so nothing placed later has to go in under water.
+                    stats.to_pour += 1;
+                    candidates.push(Candidate { key, pos, kind: Kind::Pour { bucket, into }, class: 3, order: pos.y as i64 });
+                }
+                Need::Dig => {
+                    stats.to_dig += 1;
+                    *dig_layers.entry(pos.y).or_default() += 1;
+                    // The planned block goes in once this is out: its item is needed too.
+                    if !is_air(target)
+                        && let Some(item) = item_for(target)
+                    {
+                        *needed.entry(item).or_default() += 1;
+                    }
+                    // Liquid next to it would flood in: wait for the planned block holding it
+                    // back, plug it if it's outside the plan and this spot stays empty, or put
+                    // the planned block straight back in.
+                    let (mut blocked, mut refill) = (false, None);
+                    for side in flood_sources(pos) {
+                        if !world.get_block_state(side).is_some_and(is_fluid) {
+                            continue;
+                        }
+                        match plan_at(side) {
+                            Some(t) if !is_fluid(t) && pending.contains(&side) => blocked = true,
+                            Some(_) => {}
+                            None if is_air(target) => {
+                                plugs.insert(side);
+                                blocked = true;
+                            }
+                            None => refill = item_for(target).map(|item| (target, item)),
+                        }
+                    }
+                    if blocked {
+                        stats.waiting += 1;
+                        continue;
+                    }
+                    candidates.push(Candidate { key, pos, kind: Kind::Mine { refill }, class: 0, order: -(pos.y as i64) });
+                }
+                Need::Place => {
+                    let Some(item) = item_for(target) else { continue };
+                    let below = pos.down(1);
+                    if falls(target)
+                        && plan_at(below).is_none_or(|t| is_air(t) || is_fluid(t))
+                        && world.get_block_state(below).is_some_and(free_below)
+                    {
+                        stats.would_fall += 1;
+                        continue;
+                    }
+                    stats.to_place += 1;
+                    *place_layers.entry(pos.y).or_default() += 1;
+                    *needed.entry(item).or_default() += 1;
+                    let waits = waits_for(pos, target, plan_at).iter().any(|p| pending.contains(p))
+                        || (powers(target) && near_piston(pos, &pistons));
+                    if waits {
+                        stats.waiting += 1;
+                        continue;
+                    }
+                    let supported = place::has_support(world, pos);
+                    if !supported {
+                        stats.floating += 1;
+                        unsupported.push(pos);
+                    }
+                    // Lowest layer first; within a layer, blocks that hang on others last.
+                    let hangs = target.is_collision_shape_empty() as i64;
+                    candidates.push(Candidate { key, pos, kind: Kind::Place { target, item, supported }, class: 1, order: pos.y as i64 * 2 + hangs });
+                }
             }
-            // The right block in the wrong state (facing, half...; an interrupted run, or
-            // someone else's): clicks can't turn it, so it's dug out and placed again.
-            let wrong_state = !target_air
-                && current.as_block_kind() == target.as_block_kind()
-                && !place::completes_double_slab(current, target);
-            // Something in the way that has to go first.
-            if clearable(current) && ((!replaceable(current) && current.as_block_kind() != target.as_block_kind()) || wrong_state) {
-                stats.to_dig += 1;
-                *dig_layers.entry(pos.y).or_default() += 1;
-                candidates.push(Candidate { key, pos, kind: Kind::Mine, class: 0, order: -(pos.y as i64) });
-                continue;
-            }
-            if target_air {
-                continue;
-            }
-            let Some(item) = item_for(target) else {
-                done.insert(i);
-                continue;
-            };
-            stats.to_place += 1;
-            *place_layers.entry(pos.y).or_default() += 1;
-            *needed.entry(item).or_default() += 1;
-            let supported = place::has_support(world, pos);
-            if !supported {
-                stats.floating += 1;
-                unsupported.push(pos);
-            }
-            // Lowest layer first; within a layer, blocks that hang on others last.
-            let hangs = target.is_collision_shape_empty() as i64;
-            candidates.push(Candidate { key, pos, kind: Kind::Place { target, item, supported }, class: 1, order: pos.y as i64 * 2 + hangs });
+        }
+        // Plugs go in with the digging (and stay).
+        for pos in plugs {
+            let item = THROWAWAY[0];
+            candidates.push(Candidate {
+                key: Key::Plug(pos),
+                pos,
+                kind: Kind::Place { target: scaffold_state(item), item, supported: place::has_support(world, pos) },
+                class: 0,
+                order: -(pos.y as i64),
+            });
         }
         inner.remaining.retain(|i| !done.contains(i));
         stats.done = self.plan.len() - inner.remaining.len();
@@ -447,7 +573,8 @@ impl Build {
             inner.leases.retain(|_, (_, since)| since.elapsed() < lease);
         }
         let scan_every = if solo { SCAN_EVERY_SOLO } else { SCAN_EVERY };
-        if inner.scan.as_ref().is_none_or(|s| s.at.elapsed() >= scan_every || s.candidates.is_empty()) {
+        let rescan = |s: &Scan| s.at.elapsed() >= scan_every || s.candidates.is_empty() || (inner.rescan_soon && s.at.elapsed() >= SCAN_EVERY);
+        if inner.scan.as_ref().is_none_or(rescan) {
             self.scan(&mut inner, world);
         }
         let throwaway = THROWAWAY.iter().copied().find(|k| inventory.contains_key(k));
@@ -458,17 +585,24 @@ impl Build {
         let can_take = |c: &Candidate| usable(inner_ref, c, now, max_failures, others, solo);
         let task_for = |c: &Candidate| -> Option<Task> {
             Some(match c.kind {
-                Kind::Mine => Task::Mine(c.key, c.pos),
+                Kind::Mine { refill } => Task::Mine(c.key, c.pos, refill.filter(|(_, item)| creative || inventory.contains_key(item))),
                 Kind::Toggle => Task::Toggle(c.key, c.pos),
+                Kind::Pour { bucket, into } => {
+                    if !(creative || inventory.contains_key(&bucket)) {
+                        return None;
+                    }
+                    Task::Pour(c.key, c.pos, bucket, into)
+                }
                 Kind::Place { target, item, supported } => {
-                    let scaffold = matches!(c.key, Key::Scaffold(_));
-                    let item = if scaffold { throwaway? } else { item };
+                    let throwaway_spot = matches!(c.key, Key::Scaffold(_) | Key::Plug(_));
+                    // In creative any throwaway block can be conjured.
+                    let item = if !throwaway_spot { item } else if creative { throwaway.unwrap_or(item) } else { throwaway? };
                     // The cached flag goes stale as neighbours get placed; recheck the cheap way.
                     let supported = supported || place::has_support(world, c.pos);
                     if !(creative || inventory.contains_key(&item)) || !(supported || airplace) {
                         return None;
                     }
-                    let target = if scaffold { scaffold_state(item) } else { target };
+                    let target = if throwaway_spot { scaffold_state(item) } else { target };
                     Task::Place(c.key, c.pos, target, item)
                 }
             })
@@ -492,7 +626,7 @@ impl Build {
         if !group.is_empty() {
             let positions: Vec<BlockPos> = group.iter().map(|(p, _)| *p).collect();
             let (_, task) = group.swap_remove(choose(&positions, eye, WORK_REACH));
-            if !solo && let Task::Mine(k, _) | Task::Place(k, ..) | Task::Toggle(k, _) = &task {
+            if !solo && let Task::Mine(k, ..) | Task::Place(k, ..) | Task::Toggle(k, _) | Task::Pour(k, ..) = &task {
                 inner.leases.insert(*k, (bot.to_string(), now));
             }
             return task;
@@ -518,16 +652,27 @@ impl Build {
                 .collect()
         };
         let floating = !scan.unsupported.is_empty() && !creative;
+        let plugs = !creative && scan.candidates.iter().any(|c| matches!(c.key, Key::Plug(_)));
+        let lowest = scan.unsupported.iter().min_by_key(|p| p.y).copied();
         let unloaded = scan.unloaded.iter().min_by(|a, b| a.center().distance_to(me).total_cmp(&b.center().distance_to(me))).copied();
         let others_busy = !inner.leases.is_empty();
-        let work_left = scan.candidates.iter().any(|c| !matches!(c.key, Key::Scaffold(_)) || inner.scaffold_todo.contains(&c.pos));
+        // Blocks given up on, and liquids without a bucket, don't hold up the end of the build.
+        let pourable = |c: &Candidate| match c.kind {
+            Kind::Pour { bucket, .. } => creative || inventory.contains_key(&bucket),
+            _ => true,
+        };
+        let given_up = |c: &Candidate| inner.failures.get(&c.key).is_some_and(|(n, ..)| *n >= max_failures);
+        let work_left = scan.candidates.iter().any(|c| {
+            !given_up(c) && pourable(c) && (!matches!(c.key, Key::Scaffold(_)) || inner.scaffold_todo.contains(&c.pos))
+        });
+        let no_bucket = scan.candidates.iter().filter(|c| !pourable(c)).count();
+        inner.no_bucket = no_bucket;
 
-        if floating && throwaway.is_none() {
+        if (floating || plugs) && throwaway.is_none() {
             return Task::Restock(THROWAWAY.iter().take(2).map(|k| (*k, 64)).collect());
         }
         if floating && inner.scaffold_todo.is_empty() {
             // Prop up the lowest floating block with a column from the ground.
-            let lowest = scan.unsupported.iter().min_by_key(|p| p.y).copied();
             let planned: HashSet<BlockPos> = self.plan.iter().filter(|(_, s)| !is_air(*s)).map(|(p, _)| *p).collect();
             if let Some(column) = lowest.and_then(|p| scaffold_column(world, p, &planned)) {
                 for p in &column {
@@ -606,7 +751,7 @@ impl Build {
             (Some(pos), _) => {
                 let key = Key::Scaffold(pos);
                 inner.leases.insert(key, (bot.to_string(), now));
-                Some(Task::Mine(key, pos))
+                Some(Task::Mine(key, pos, None))
             }
             _ if leased => Some(Task::Wait),
             (None, Some(pos)) => Some(Task::Travel(pos)),
@@ -672,15 +817,7 @@ impl Build {
     fn failures_given_up(&self) -> Vec<BlockPos> {
         let max = config::get().build.max_failures;
         let inner = self.inner.lock();
-        inner
-            .failures
-            .iter()
-            .filter(|(_, (n, ..))| *n >= max)
-            .map(|(k, _)| match k {
-                Key::Plan(i) => self.plan[*i].0,
-                Key::Scaffold(p) => *p,
-            })
-            .collect()
+        inner.failures.iter().filter(|(_, (n, ..))| *n >= max).map(|(k, _)| self.key_pos(*k)).collect()
     }
 
     fn percent(&self) -> u32 {
@@ -718,7 +855,7 @@ impl Build {
         let s = inner.stats;
         let bots = inner.workers.values().filter(|t| now.saturating_duration_since(**t) < WORKER_TIMEOUT).count();
         let mut lines = vec![format!(
-            "{}: {}/{} done ({}%). To dig {}, to place {}{}{}{}. {} bot{} working.",
+            "{}: {}/{} done ({}%). To dig {}, to place {}{}{}{}{}{}. {} bot{} working.",
             self.name,
             s.done,
             self.plan.len(),
@@ -727,12 +864,17 @@ impl Build {
             s.to_place,
             if s.floating > 0 { format!(" ({} floating)", s.floating) } else { String::new() },
             if s.to_toggle > 0 { format!(", to adjust {}", s.to_toggle) } else { String::new() },
+            if s.to_pour > 0 { format!(", to pour {}", s.to_pour) } else { String::new() },
+            if s.waiting > 0 { format!(", {} waiting on other blocks", s.waiting) } else { String::new() },
             if s.unloaded > 0 { format!(", {} not loaded yet", s.unloaded) } else { String::new() },
             bots,
             if bots == 1 { "" } else { "s" },
         )];
         if let Some(l) = s.layer {
             lines.push(format!("Layer y={}: {} of {} blocks left.", l.y, l.left, l.total));
+        }
+        if let Some(line) = skipped_line(s.would_fall, inner.no_bucket) {
+            lines.push(line);
         }
         let (placed, mined) = (inner.placed.per_minute(now), inner.mined.per_minute(now));
         lines.push(match combined(placed, mined) {
@@ -766,10 +908,7 @@ impl Build {
                 .iter()
                 .take(3)
                 .map(|(k, why)| {
-                    let p = match k {
-                        Key::Plan(i) => self.plan[*i].0,
-                        Key::Scaffold(p) => *p,
-                    };
+                    let p = self.key_pos(**k);
                     format!("{} {} {} ({why})", p.x, p.y, p.z)
                 })
                 .collect();
@@ -785,6 +924,29 @@ impl Build {
         }
         lines
     }
+
+    fn key_pos(&self, key: Key) -> BlockPos {
+        match key {
+            Key::Plan(i) => self.plan[i].0,
+            Key::Scaffold(p) | Key::Plug(p) => p,
+        }
+    }
+}
+
+/// What the build leaves out, and why, for `buildinfo`.
+fn skipped_line(would_fall: usize, no_bucket: usize) -> Option<String> {
+    let mut parts = Vec::new();
+    if would_fall > 0 {
+        parts.push(format!("{would_fall} sand/gravel-like block{} with nothing under {} (would fall)", plural(would_fall), if would_fall == 1 { "it" } else { "them" }));
+    }
+    if no_bucket > 0 {
+        parts.push(format!("{no_bucket} water/lava block{} (no bucket; give me water or lava buckets)", plural(no_bucket)));
+    }
+    (!parts.is_empty()).then(|| format!("Skipped: {}.", parts.join(", ")))
+}
+
+fn plural(n: usize) -> &'static str {
+    if n == 1 { "" } else { "s" }
 }
 
 /// Whether a bot may take this candidate now: not given up on or resting after a failure,
@@ -888,6 +1050,97 @@ fn batch_candidates(candidates: &[Candidate], first: &Candidate, eye: Vec3, feet
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::place::tests::state;
+    use azalea::{
+        core::position::ChunkPos,
+        world::{Chunk, PartialChunkStorage},
+    };
+
+    /// A loaded world (chunks -1..=1) with `blocks` set; keep the partial storage alive with it.
+    fn world_with(blocks: &[(BlockPos, BlockState)]) -> (PartialChunkStorage, World) {
+        let mut partial = PartialChunkStorage::default();
+        let mut world = World::default();
+        for x in -1..=1 {
+            for z in -1..=1 {
+                partial.set(&ChunkPos::new(x, z), Some(Chunk::default()), &mut world.chunks);
+            }
+        }
+        for &(pos, s) in blocks {
+            world.chunks.set_block_state(pos, s);
+        }
+        (partial, world)
+    }
+
+    fn listed(b: &Build) -> Vec<Key> {
+        b.inner.lock().scan.as_ref().unwrap().candidates.iter().map(|c| c.key).collect()
+    }
+
+    #[test]
+    fn scan_waits_for_supports_pistons_and_liquids() {
+        let p = BlockPos::new;
+        let stone = state("stone", &[]);
+        let water = state("water", &[("level", "0")]);
+        let mut blocks: Vec<(BlockPos, BlockState)> = (-4..16).flat_map(|x| (-4..8).map(move |z| (p(x, 63, z), stone))).collect();
+        blocks.extend([(p(10, 64, 0), stone), (p(11, 64, 0), water)]);
+        let (_partial, world) = world_with(&blocks);
+        let plan = vec![
+            (p(0, 64, 0), stone),
+            (p(0, 65, 0), state("sand", &[])),
+            (p(1, 64, 0), state("wall_torch", &[("facing", "east")])),
+            (p(3, 66, 3), state("gravel", &[])),
+            (p(5, 64, 0), state("piston", &[("facing", "up")])),
+            (p(6, 64, 0), state("redstone_block", &[])),
+            (p(8, 64, 0), water),
+            (p(10, 64, 0), BlockState::AIR),
+        ];
+        let b = Build::new("t".into(), "scan test".into(), plan);
+        b.scan(&mut b.inner.lock(), &world);
+        let keys = listed(&b);
+        for listed_now in [Key::Plan(0), Key::Plan(4), Key::Plan(6), Key::Plug(p(11, 64, 0))] {
+            assert!(keys.contains(&listed_now), "{listed_now:?} in {keys:?}");
+        }
+        for waiting in [1, 2, 3, 5, 7] {
+            assert!(!keys.contains(&Key::Plan(waiting)), "{waiting} in {keys:?}");
+        }
+        let stats = b.inner.lock().stats;
+        assert_eq!((stats.would_fall, stats.waiting, stats.to_pour), (1, 4, 1));
+        let pour = b.inner.lock().scan.as_ref().unwrap().candidates.iter().find(|c| c.key == Key::Plan(6)).map(|c| c.class);
+        assert_eq!(pour, Some(3), "liquids go last");
+        assert!(skipped_line(stats.would_fall, 0).unwrap().contains("1 sand/gravel-like block with nothing under it"));
+
+        // The stone, the piston and the plug go in: everything waiting on them is free.
+        world.chunks.set_block_state(p(0, 64, 0), stone);
+        world.chunks.set_block_state(p(5, 64, 0), state("piston", &[("facing", "up")]));
+        world.chunks.set_block_state(p(11, 64, 0), state("dirt", &[]));
+        b.scan(&mut b.inner.lock(), &world);
+        let keys = listed(&b);
+        for listed_now in [Key::Plan(1), Key::Plan(2), Key::Plan(5), Key::Plan(7)] {
+            assert!(keys.contains(&listed_now), "{listed_now:?} in {keys:?}");
+        }
+        assert!(!keys.iter().any(|k| matches!(k, Key::Plug(_))));
+        assert_eq!(b.inner.lock().stats.waiting, 0);
+    }
+
+    #[test]
+    fn digging_next_to_outside_water_puts_the_block_straight_back() {
+        let p = BlockPos::new;
+        let (stone, dirt) = (state("stone", &[]), state("dirt", &[]));
+        let (_partial, world) = world_with(&[(p(0, 64, 0), dirt), (p(1, 64, 0), state("water", &[("level", "0")]))]);
+        let b = Build::new("t".into(), "refill test".into(), vec![(p(0, 64, 0), stone)]);
+        b.scan(&mut b.inner.lock(), &world);
+        let inner = b.inner.lock();
+        let c = inner.scan.as_ref().unwrap().candidates[0];
+        assert!(matches!(c.kind, Kind::Mine { refill: Some((t, ItemKind::Stone)) } if t == stone), "{c:?}");
+    }
+
+    #[test]
+    fn skipped_blocks_are_explained() {
+        assert_eq!(skipped_line(0, 0), None);
+        assert_eq!(
+            skipped_line(2, 1).unwrap(),
+            "Skipped: 2 sand/gravel-like blocks with nothing under them (would fall), 1 water/lava block (no bucket; give me water or lava buckets)."
+        );
+    }
 
     fn placing(i: usize, pos: BlockPos, hangs: bool) -> Candidate {
         Candidate {
@@ -931,9 +1184,9 @@ mod tests {
     #[test]
     fn finished_tasks_leave_the_cached_list() {
         let b = Build::new("t".into(), "t".into(), vec![(BlockPos::new(0, 0, 0), BlockState::AIR)]);
-        let c = Candidate { key: Key::Plan(0), pos: BlockPos::new(0, 0, 0), kind: Kind::Mine, class: 0, order: 0 };
-        let d = Candidate { key: Key::Plan(1), pos: BlockPos::new(1, 0, 0), kind: Kind::Mine, class: 0, order: 0 };
-        let e = Candidate { key: Key::Plan(2), pos: BlockPos::new(2, 0, 0), kind: Kind::Mine, class: 0, order: 0 };
+        let c = Candidate { key: Key::Plan(0), pos: BlockPos::new(0, 0, 0), kind: Kind::Mine { refill: None }, class: 0, order: 0 };
+        let d = Candidate { key: Key::Plan(1), pos: BlockPos::new(1, 0, 0), kind: Kind::Mine { refill: None }, class: 0, order: 0 };
+        let e = Candidate { key: Key::Plan(2), pos: BlockPos::new(2, 0, 0), kind: Kind::Mine { refill: None }, class: 0, order: 0 };
         b.inner.lock().scan =
             Some(Scan { at: Instant::now(), candidates: vec![c, d, e], needed: HashMap::new(), unsupported: vec![], unloaded: vec![] });
         b.complete(&[(Key::Plan(0), Work::Mined)]);
@@ -1055,7 +1308,7 @@ mod tests {
             placing(5, BlockPos::new(0, 65, 2), false),
             placing(6, BlockPos::new(0, 66, 1), false),
             // Digging isn't batched.
-            Candidate { key: Key::Plan(7), pos: BlockPos::new(1, 64, 1), kind: Kind::Mine, class: 0, order: -64 },
+            Candidate { key: Key::Plan(7), pos: BlockPos::new(1, 64, 1), kind: Kind::Mine { refill: None }, class: 0, order: -64 },
             // Neither is scaffolding.
             Candidate { key: Key::Scaffold(BlockPos::new(-1, 64, 1)), ..placing(8, BlockPos::new(-1, 64, 1), false) },
             placing(9, BlockPos::new(2, 64, 2), false),

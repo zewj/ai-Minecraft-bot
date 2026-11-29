@@ -24,8 +24,9 @@ pub enum Mode {
     Build,
     Give,
     Farm,
-    /// Supply chest trips and inventory sorting.
+    /// Supply chest trips, crafting, smelting and inventory sorting.
     Items,
+    Guard,
 }
 
 impl Mode {
@@ -39,6 +40,7 @@ impl Mode {
             Mode::Give => "give",
             Mode::Farm => "farm",
             Mode::Items => "items",
+            Mode::Guard => "guard",
         }
     }
 }
@@ -70,6 +72,15 @@ pub struct SavedOrder {
     pub role: auth::Role,
 }
 
+/// A job's measured speed, for status lines and the mod's overlay.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Rate {
+    /// Blocks (placed, mined or dug) per minute.
+    pub per_min: f64,
+    /// Rough time left, if the job has a known end.
+    pub eta: Option<std::time::Duration>,
+}
+
 /// One bot's state. The swarm clones it into the bot again after a reconnect; every field is
 /// shared, so nothing is lost.
 #[derive(Clone, Component, Default)]
@@ -89,6 +100,8 @@ pub struct State {
     pub nav_status: Arc<AtomicU8>,
     /// What the current job is up to, for `status` ("12/40 diamonds", "build 35%").
     pub activity: Arc<Mutex<String>>,
+    /// The current job's speed and time left, when it can tell (status `bpm=`/`eta=`).
+    pub rate: Arc<Mutex<Option<Rate>>>,
     /// Where and when the bot last made real progress while navigating.
     pub last_moved: Arc<Mutex<Option<(Vec3, Instant)>>>,
     /// When the last navigation call ended, to tell a continuing trip from a fresh one.
@@ -142,6 +155,7 @@ impl State {
         }
         *self.mode.lock() = Mode::Idle;
         self.activity.lock().clear();
+        *self.rate.lock() = None;
         self.set_nav(NavStatus::Ok);
         if online {
             *self.order.lock() = None;

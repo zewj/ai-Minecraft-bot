@@ -9,8 +9,8 @@ import net.minecraft.client.input.InputWithModifiers;
 import net.minecraft.network.chat.Component;
 
 /**
- * One bot on the Bots page: status dot, name, a CREATIVE tag in creative mode, mode (or "stuck"), health and food,
- * position, job progress and activity. Click to pick it.
+ * One bot on the Bots page: status dot, name, a CREATIVE or SURVIVAL tag (with "forced" when it differs from the game
+ * mode), mode (or "stuck"), health and food, position, job progress, speed and time left, and activity. Click to pick it.
  */
 class BotCard extends AbstractButton {
 	static final int HEIGHT = 64;
@@ -42,11 +42,16 @@ class BotCard extends AbstractButton {
 		String mode = Ui.mode(bot);
 		Ui.textRight(g, font, mode, right, y + 8, Ui.modeColor(bot));
 		int nameRoom = right - left - 10 - font.width(mode) - 8;
-		int tagW = bot.creative() ? Ui.tagWidth(font, "CREATIVE") : 0;
+		String tag = Ui.behaviour(bot);
+		String forced = bot.forced() ? "forced" : "";
+		int tagW = tag.isEmpty() ? 0 : Ui.tagWidth(font, tag) + (forced.isEmpty() ? 0 : 4 + font.width(forced));
 		String name = Ui.fit(font, bot.name, tagW > 0 && nameRoom - tagW - 6 >= 24 ? nameRoom - tagW - 6 : nameRoom);
 		g.text(font, name, left + 10, y + 8, Ui.TEXT, false);
 		int tagX = left + 10 + font.width(name) + 6;
-		if (tagW > 0 && tagX + tagW <= right - font.width(mode) - 6) Ui.tag(g, font, "CREATIVE", tagX, y + 7, Ui.ACCENT);
+		if (tagW > 0 && tagX + tagW <= right - font.width(mode) - 6) {
+			Ui.tag(g, font, tag, tagX, y + 7, Ui.behaviourColor(bot));
+			if (!forced.isEmpty()) g.text(font, forced, tagX + Ui.tagWidth(font, tag) + 4, y + 8, Ui.FAINT, false);
+		}
 
 		if (bot.mode.isEmpty()) {
 			g.text(font, "No status yet", left, y + 24, Ui.FAINT, false);
@@ -61,11 +66,22 @@ class BotCard extends AbstractButton {
 
 		g.text(font, bot.pos, left, y + 34, Ui.MUTED, false);
 		boolean working = bot.progress >= 0 && bot.busy();
-		if (working && font.width(bot.pos) + 12 + font.width(bot.progressText) <= right - left) {
-			Ui.textRight(g, font, bot.progressText, right, y + 34, Ui.TEXT);
-		}
+		String job = details(font, working ? bot.progressText : "", Ui.rate(bot), right - left - font.width(bot.pos) - 12);
+		if (!job.isEmpty()) Ui.textRight(g, font, job, right, y + 34, Ui.TEXT);
 		g.text(font, Ui.fit(font, bot.activity, right - left), left, y + 45, Ui.TEXT, false);
 		if (working) Ui.bar(g, left, y + 57, right - left, 2, bot.progress, Ui.ACCENT);
+	}
+
+	/** Progress and rate together when they fit, else progress with only the time left, else whichever part fits. */
+	private static String details(Font font, String progress, String rate, int room) {
+		String both = progress.isEmpty() || rate.isEmpty() ? progress + rate : progress + " \u00b7 " + rate;
+		int dot = rate.indexOf(" \u00b7 ");
+		String timeLeft = dot >= 0 ? rate.substring(dot + 3) : rate;
+		String shorter = progress.isEmpty() || timeLeft.isEmpty() ? progress + timeLeft : progress + " \u00b7 " + timeLeft;
+		for (String candidate : new String[] {both, shorter, timeLeft, progress}) {
+			if (!candidate.isEmpty() && font.width(candidate) <= room) return candidate;
+		}
+		return "";
 	}
 
 	@Override

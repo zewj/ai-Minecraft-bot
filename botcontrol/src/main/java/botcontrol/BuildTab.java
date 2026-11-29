@@ -107,6 +107,8 @@ final class BuildTab extends PanelTab {
 				.tip("Send the file to the bots (skipped if they already have it)"),
 			primary("Build", this::buildHere).enabled(picked)
 				.tip("Upload if needed, then build at the origin (blank: your feet)"),
+			spec("Preview", this::preview).enabled(picked)
+				.tip("Upload if needed, then have the bots check the build with this rotation and mirror without placing anything"),
 			spec("Litematica", this::buildPlacement).enabled(Litematica.installed())
 				.tip(Litematica.installed() ? "Upload and build Litematica's selected placement, with its origin, rotation and mirror" : "Litematica is not installed"),
 			spec("Materials", () -> withFile(p -> Swarm.requestMaterials(Upload.fileName(p)))).enabled(picked)
@@ -208,6 +210,15 @@ final class BuildTab extends PanelTab {
 		} catch (Exception | LinkageError e) {
 			Swarm.log(null, "Litematica: " + (e.getMessage() != null ? e.getMessage() : e.toString()), Swarm.Kind.ERROR);
 		}
+	}
+
+	/** {@code build preview}: the selected file with the rotation and mirror; a preview has no origin. */
+	private void preview() {
+		withFile(path -> {
+			String command = "build preview " + Upload.fileName(path) + (rotation != 0 ? " rot=" + rotation : "")
+				+ ("none".equals(mirror) ? "" : " mirror=" + mirror);
+			Swarm.startUpload(path, () -> Swarm.order(command));
+		});
 	}
 
 	private static String buildCommand(String name, int x, int y, int z, int rotation, String mirror) {
