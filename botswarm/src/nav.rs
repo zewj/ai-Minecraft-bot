@@ -147,7 +147,8 @@ fn eye(n: BlockPos) -> Vec3 {
 
 /// The goal with fresh world data and other bots' positions.
 fn goal_for(bot: &Client, target: Target) -> NavGoal {
-    let chunks = bot.world().ok().map(|w| w.read().chunks.clone());
+    // Copying the chunk map isn't free, and only "reach" goals raycast through it.
+    let chunks = matches!(target, Target::Reach(_)).then(|| bot.world().ok().map(|w| w.read().chunks.clone())).flatten();
     let others = bot.resource::<SwarmState>().others(&bot.username());
     NavGoal::new(target, chunks, others)
 }
@@ -173,6 +174,8 @@ fn opts_for(dig: bool, stage: u8) -> PathfinderOpts {
 }
 
 fn start(bot: &Client, target: Target, dig: bool, stage: u8) {
+    // Placement leaves the bot crouched; walking crouched is slow.
+    let _ = bot.set_crouching(false);
     pathing::allow_building(bot, dig && config::get().pathing.allow_building);
     bot.start_goto_with_opts(goal_for(bot, target), opts_for(dig, stage));
 }

@@ -78,11 +78,20 @@ fn bot_inside(bot: &Client, pos: BlockPos) -> bool {
 
 /// Right-click: send the look, then the click packet, the way a real client does.
 async fn click(bot: &Client, c: Click, sneak: bool) {
-    let _ = bot.set_crouching(sneak);
-    let _ = bot.set_direction(c.yaw, c.pitch);
-    // The rotation and sneak state go out with the next tick's movement packets, and the
-    // server uses them when it handles the click.
-    bot.wait_ticks(1).await;
+    // Already looking that way and crouched right (consecutive blocks along a wall, a lone bot
+    // working steadily): the server has this rotation already, so no tick to wait.
+    let aligned = bot.crouching() == sneak
+        && bot.direction().is_ok_and(|d| {
+            let yaw = (d.y_rot() - c.yaw).rem_euclid(360.);
+            yaw.min(360. - yaw) < 0.5 && (d.x_rot() - c.pitch).abs() < 0.5
+        });
+    if !aligned {
+        let _ = bot.set_crouching(sneak);
+        let _ = bot.set_direction(c.yaw, c.pitch);
+        // The rotation and sneak state go out with the next tick's movement packets, and the
+        // server uses them when it handles the click.
+        bot.wait_ticks(1).await;
+    }
     let seq = bot
         .ecs
         .write()
@@ -95,10 +104,8 @@ async fn click(bot: &Client, c: Click, sneak: bool) {
         seq,
     });
     bot.ecs.write().trigger(azalea::interact::SwingArmEvent { entity: bot.entity });
-    bot.wait_ticks(1).await;
-    if sneak {
-        let _ = bot.set_crouching(false);
-    }
+    // Stay crouched: the next placement usually wants it too, and the pathfinder stands the
+    // bot up by itself as soon as it walks.
 }
 
 /// Wait (up to ~half a second) for the server to report the block at `pos` changed.

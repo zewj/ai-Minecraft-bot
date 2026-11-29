@@ -185,6 +185,12 @@ impl Default for auth::Auth {
 }
 
 impl SwarmState {
+    /// Only one bot: the fast path. Claims, leases, spacing and shared positions are skipped,
+    /// since nobody else can take a task or stand in the way.
+    pub fn solo(&self) -> bool {
+        self.bots.len() <= 1
+    }
+
     pub fn is_bot(&self, name: &str) -> bool {
         self.bots.iter().any(|b| b.eq_ignore_ascii_case(name))
     }
@@ -202,8 +208,11 @@ impl SwarmState {
         }
     }
 
-    /// Other bots' positions (not `me`).
+    /// Other bots' positions (not `me`). Empty, without locking, for a lone bot.
     pub fn others(&self, me: &str) -> Vec<Vec3> {
+        if self.solo() {
+            return Vec::new();
+        }
         self.positions.lock().iter().filter(|(n, _)| !n.eq_ignore_ascii_case(me)).map(|(_, p)| *p).collect()
     }
 }

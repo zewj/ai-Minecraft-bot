@@ -40,6 +40,12 @@ pub async fn hold(bot: &Client, item: ItemKind) -> bool {
     let slots = menu.slots();
     let hotbar = menu.hotbar_slots_range();
     let start = *hotbar.start();
+    // Already in hand (the common case for runs of the same block): nothing to do.
+    if let Ok(selected) = bot.selected_hotbar_slot()
+        && slots.get(start + selected as usize).is_some_and(|s| s.kind() == item)
+    {
+        return true;
+    }
     if let Some(i) = hotbar.clone().find(|&i| slots[i].kind() == item) {
         bot.set_selected_hotbar_slot((i - start) as u8);
         bot.wait_ticks(1).await;
@@ -104,8 +110,9 @@ pub async fn run(bot: Client, state: State, job: u64, build: Arc<Build>, reply: 
             }
         }
         let inventory = inventory_counts(&bot);
+        let solo = swarm.solo();
         let others = swarm.others(&name);
-        let task = build.next(&world.read(), me, &name, &others, &inventory, creative);
+        let task = build.next(&world.read(), me, &name, &others, &inventory, creative, solo);
         match task {
             Task::Done => {
                 let given_up = build.failures_given_up();
@@ -136,15 +143,26 @@ pub async fn run(bot: Client, state: State, job: u64, build: Arc<Build>, reply: 
                     let _ = bot.mine_with_auto_tool(pos).await;
                 }
                 let cleared = world.read().get_block_state(pos).is_some_and(|s| !clearable(s));
-                if !cleared && keep_going() {
-                    let reason = if walked == NavOutcome::Arrived { "couldn't dig it" } else { "couldn't get there" };
-                    build.failed(&name, key, pos, reason, Duration::from_secs(20));
+                if cleared {
+                    build.complete(key);
+                } else {
+                    if keep_going() {
+                        let reason = if walked == NavOutcome::Arrived { "couldn't dig it" } else { "couldn't get there" };
+                        build.failed(&name, key, pos, reason, Duration::from_secs(20));
+                    }
+                    build.release(key);
                 }
-                build.release(key);
             }
             Task::Place(key, pos, target, item) => {
                 let outcome = place_one(&bot, &state, &swarm, pos, target, item, &keep_going).await;
                 match outcome {
+                    // Done only if it fully matches; a first slab of a double slab stays listed.
+                    Some(place::Outcome::Placed)
+                        if world.read().get_block_state(pos).is_some_and(|s| place::matches(s, target)) =>
+                    {
+                        build.complete(key);
+                        continue;
+                    }
                     Some(place::Outcome::Placed) => {}
                     Some(place::Outcome::Wrong(what)) => {
                         tracing::info!(build = %build.name, x = pos.x, y = pos.y, z = pos.z, block = place::block_id(target), what, "placed wrong; breaking it to retry");
@@ -161,7 +179,17 @@ pub async fn run(bot: Client, state: State, job: u64, build: Arc<Build>, reply: 
             Task::Toggle(key, pos) => {
                 nav::go(&bot, &state, Target::Stand(pos, place::REACH - 0.3), Opts::job(30), &keep_going).await;
                 hold_nothing(&bot).await;
-                if !place::toggle(&bot, pos).await && keep_going() {
+                let toggled = place::toggle(&bot, pos).await;
+                if toggled && build.matches_now(key, &world.read()) {
+                    build.complete(key);
+                    continue;
+                }
+                if toggled {
+                    // Repeaters can need a few clicks: keep it listed for the next one.
+                    build.release(key);
+                    continue;
+                }
+                if keep_going() {
                     build.failed(&name, key, pos, "toggle didn't take", Duration::from_secs(10));
                 }
                 build.release(key);

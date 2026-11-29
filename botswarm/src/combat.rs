@@ -189,7 +189,10 @@ pub fn survive(bot: &Client, state: &State, tick: u64) -> eyre::Result<()> {
         return Ok(());
     };
     // Let the other bots know there's a fight here.
-    bot.resource::<crate::state::SwarmState>().under_attack.lock().insert(bot.username(), (me, std::time::Instant::now()));
+    let swarm = bot.resource::<crate::state::SwarmState>();
+    if !swarm.solo() {
+        swarm.under_attack.lock().insert(bot.username(), (me, std::time::Instant::now()));
+    }
     let in_reach = enemy.position().is_ok_and(|p| me.distance_to(p) < REACH);
     if !in_reach {
         // Start the next crit attempt fresh, not with jumps left over from an earlier fight.

@@ -36,6 +36,8 @@ use crate::{config, place};
 
 /// How long a scan of the plan is reused before scanning again.
 const SCAN_EVERY: Duration = Duration::from_millis(750);
+/// A lone bot drops finished tasks from the list itself, so it can rescan far less often.
+const SCAN_EVERY_SOLO: Duration = Duration::from_secs(3);
 
 pub struct Build {
     pub name: String,
@@ -178,6 +180,27 @@ impl Build {
         self.inner.lock().leases.remove(&key);
     }
 
+    /// A task succeeded: drop it from the shared list right away, so nobody (including this
+    /// bot) picks it again before the next scan notices.
+    fn complete(&self, key: Key) {
+        let mut inner = self.inner.lock();
+        inner.leases.remove(&key);
+        if let Some(scan) = inner.scan.as_mut() {
+            scan.candidates.retain(|c| c.key != key);
+        }
+    }
+
+    /// Whether the block for this task is already right in the world.
+    fn matches_now(&self, key: Key, world: &World) -> bool {
+        match key {
+            Key::Plan(i) => {
+                let (pos, target) = self.plan[i];
+                world.get_block_state(pos).is_some_and(|s| place::matches(s, target))
+            }
+            Key::Scaffold(_) => true,
+        }
+    }
+
     /// A task failed: try again after `cooldown`, up to `max_failures` times.
     fn failed(&self, bot: &str, key: Key, pos: BlockPos, reason: &'static str, cooldown: Duration) {
         let max = config::get().build.max_failures;
@@ -269,26 +292,37 @@ impl Build {
     }
 
     /// Pick this bot's next task and lease it.
-    fn next(&self, world: &World, me: Vec3, bot: &str, others: &[Vec3], inventory: &HashMap<ItemKind, u32>, creative: bool) -> Task {
-        let lease = Duration::from_secs(config::get().build.claim_lease_secs);
+    ///
+    /// `solo` is the fast path for a lone bot: no leases (nobody else can take a task), no
+    /// spacing checks, fewer scans (finished tasks are dropped from the list as they're done),
+    /// and layers taken two at a time so the bot works through what's near it instead of
+    /// crossing the whole build for each block of the lowest layer.
+    #[allow(clippy::too_many_arguments)]
+    fn next(&self, world: &World, me: Vec3, bot: &str, others: &[Vec3], inventory: &HashMap<ItemKind, u32>, creative: bool, solo: bool) -> Task {
         let max_failures = config::get().build.max_failures;
         let mut inner = self.inner.lock();
         let now = Instant::now();
-        inner.leases.retain(|_, (_, since)| since.elapsed() < lease);
-        if inner.scan.as_ref().is_none_or(|s| s.at.elapsed() >= SCAN_EVERY) {
+        if !solo {
+            let lease = Duration::from_secs(config::get().build.claim_lease_secs);
+            inner.leases.retain(|_, (_, since)| since.elapsed() < lease);
+        }
+        let scan_every = if solo { SCAN_EVERY_SOLO } else { SCAN_EVERY };
+        if inner.scan.as_ref().is_none_or(|s| s.at.elapsed() >= scan_every || s.candidates.is_empty()) {
             self.scan(&mut inner, world);
         }
         let throwaway = THROWAWAY.iter().copied().find(|k| inventory.contains_key(k));
+        let airplace = creative || config::get().creative.airplace_in_survival;
 
         let inner_ref = &*inner;
         let usable = |c: &Candidate| {
-            !inner_ref.leases.contains_key(&c.key)
-                && inner_ref.failures.get(&c.key).is_none_or(|(n, until, _)| *n < max_failures && *until <= now)
-                // Keep out of other bots' space: don't place into them or dig from under them.
-                && !others.iter().any(|o| {
-                    let feet = BlockPos::from(*o);
-                    (feet == c.pos || feet.up(1) == c.pos || feet.down(1) == c.pos) && o.distance_to(me) > 0.1
-                })
+            inner_ref.failures.get(&c.key).is_none_or(|(n, until, _)| *n < max_failures && *until <= now)
+                && (solo
+                    || (!inner_ref.leases.contains_key(&c.key)
+                        // Keep out of other bots' space: don't place into them or dig from under them.
+                        && !others.iter().any(|o| {
+                            let feet = BlockPos::from(*o);
+                            feet == c.pos || feet.up(1) == c.pos || feet.down(1) == c.pos
+                        })))
         };
         let scan = inner_ref.scan.as_ref().expect("scanned above");
         let mut best: Option<((u8, i64, f64), Task)> = None;
@@ -299,27 +333,36 @@ impl Build {
                 Kind::Place { target, item, supported } => {
                     let scaffold = matches!(c.key, Key::Scaffold(_));
                     let item = if scaffold { match throwaway { Some(t) => t, None => continue } } else { item };
-                    let have = creative || inventory.contains_key(&item);
-                    if !have || !(supported || creative || crate::config::get().creative.airplace_in_survival) {
+                    // The cached flag goes stale as neighbours get placed; recheck the cheap way.
+                    let supported = supported || place::has_support(world, c.pos);
+                    if !(creative || inventory.contains_key(&item)) || !(supported || airplace) {
                         continue;
                     }
                     let target = if scaffold { scaffold_state(item) } else { target };
                     Task::Place(c.key, c.pos, target, item)
                 }
             };
-            let score = (c.class, c.order, c.pos.center().distance_to(me));
+            // Placement order is y*2 (+1 for hanging blocks); a lone bot takes two layers per band.
+            let order = band(c.order, solo);
+            let score = (c.class, order, c.pos.center().distance_to(me));
             if best.as_ref().is_none_or(|(s, _)| score.partial_cmp(s).is_some_and(|o| o.is_lt())) {
                 best = Some((score, task));
             }
         }
         if let Some((_, task)) = best {
-            if let Task::Mine(k, _) | Task::Place(k, ..) | Task::Toggle(k, _) = &task {
+            if !solo && let Task::Mine(k, _) | Task::Place(k, ..) | Task::Toggle(k, _) = &task {
                 inner.leases.insert(*k, (bot.to_string(), now));
             }
             return task;
         }
 
-        // Nothing this bot can do. Why?
+        // Nothing this bot can do. Decide why from fresh data, not a scan that may predate the
+        // last few blocks.
+        if scan.at.elapsed() >= SCAN_EVERY {
+            inner.scan = None;
+            drop(inner);
+            return self.next(world, me, bot, others, inventory, creative, solo);
+        }
         let shortfall: HashMap<ItemKind, u32> = if creative {
             HashMap::new()
         } else {
@@ -465,6 +508,12 @@ impl Build {
     }
 }
 
+/// Sort key within a task class. Several bots keep strict layers; a lone bot treats two
+/// layers as one band, so it finishes what's near it instead of crossing the build per block.
+fn band(order: i64, solo: bool) -> i64 {
+    if solo { order.div_euclid(4) } else { order }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -484,6 +533,27 @@ mod tests {
         let lease = Duration::from_secs(config::get().build.claim_lease_secs);
         b.inner.lock().leases.retain(|_, (_, since)| since.elapsed() < lease);
         assert!(b.inner.lock().leases.is_empty());
+    }
+
+    #[test]
+    fn a_lone_bot_takes_two_layers_at_a_time() {
+        // Placement order is y*2 (+1 for hanging blocks).
+        let o = |y: i64, hangs: i64| y * 2 + hangs;
+        assert_eq!(band(o(64, 0), true), band(o(65, 1), true), "y 64 and 65 share a band");
+        assert!(band(o(65, 1), true) < band(o(66, 0), true));
+        assert!(band(o(64, 0), false) < band(o(65, 0), false), "several bots keep strict layers");
+        // Digging goes top down (order -y): the same banding holds for negative orders.
+        assert_eq!(band(-71, true), band(-72, true));
+    }
+
+    #[test]
+    fn finished_tasks_leave_the_cached_list() {
+        let b = Build::new("t".into(), "t".into(), vec![(BlockPos::new(0, 0, 0), BlockState::AIR)]);
+        let c = Candidate { key: Key::Plan(0), pos: BlockPos::new(0, 0, 0), kind: Kind::Mine, class: 0, order: 0 };
+        b.inner.lock().scan =
+            Some(Scan { at: Instant::now(), candidates: vec![c], needed: HashMap::new(), unsupported: vec![], unloaded: None });
+        b.complete(Key::Plan(0));
+        assert!(b.inner.lock().scan.as_ref().unwrap().candidates.is_empty());
     }
 
     #[test]

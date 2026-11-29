@@ -153,7 +153,10 @@ fn on_tick(bot: &Client, state: &State) -> eyre::Result<()> {
     let tick = bot.ticks_connected();
     outbox::flush(bot, state, tick);
     let _ = combat::survive(bot, state, tick);
-    if tick.is_multiple_of(10)
+    // Positions and fight reports only matter when there are other bots to share them with.
+    let solo = bot.resource::<SwarmState>().solo();
+    if !solo
+        && tick.is_multiple_of(10)
         && let Ok(pos) = bot.position()
     {
         bot.resource::<SwarmState>().positions.lock().insert(bot.username(), pos);
@@ -171,7 +174,7 @@ fn on_tick(bot: &Client, state: &State) -> eyre::Result<()> {
         if !busy_job && !bot.is_mining() && !bot.is_executing_path() {
             tokio::spawn(survival::eat_if_needed(bot.clone(), state.clone()));
         }
-        if state.mode() == Mode::Idle && !state.fleeing.load(SeqCst) {
+        if !solo && state.mode() == Mode::Idle && !state.fleeing.load(SeqCst) {
             combat::help_allies(bot);
         }
     }

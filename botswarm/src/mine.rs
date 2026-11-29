@@ -265,6 +265,14 @@ fn next_block(bot: &Client, swarm: &SwarmState, kinds: &HashSet<BlockKind>, skip
     let world = bot.world()?;
     let world = world.read();
     let states = BlockStates::from(kinds);
+    // A lone bot has nobody to share with: skip the claims.
+    if swarm.solo() {
+        return Ok(world
+            .find_blocks(pos, &states)
+            .take_while(|b| (b.x - here.x).abs() + (b.y - here.y).abs() + (b.z - here.z).abs() <= 110)
+            .filter(|b| b.center().distance_to(pos) < 64.)
+            .find(|b| !skip.contains(b)));
+    }
     let mut claimed = swarm.claimed.lock();
     // find_blocks walks outward by x+y+z distance; 110 covers every block within 64 in a straight line.
     let found = world

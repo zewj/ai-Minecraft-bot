@@ -80,6 +80,17 @@ The bots also keep out of each other's way. They choose places to stand away fro
 - **Saving:** builds are saved to `jobs.txt` until they finish. After a crash, a restart or a `stop`, `resume` (or `build.auto_resume` on startup) carries on where they left off.
 - **Final check:** at the end they check the whole build once more and fix anything that changed.
 
+## One bot: the fast path
+
+With a single account in `accounts.txt`, every piece of coordination is skipped, because nobody else can take a task or stand in the way:
+
+- **No coordination:** no task leases, no claimed-block bookkeeping when mining, no spacing checks, no sharing of positions or fight reports.
+- **Building order:** the builder takes the plan two layers at a time instead of strictly one. That lets the bot finish everything near it instead of crossing the whole build for each block of the lowest layer.
+- **Fewer re-checks:** finished tasks drop off the bot's task list as soon as they're done, so the whole plan is only re-checked every few seconds.
+- **No wasted ticks:** placing doesn't wait a tick to re-aim when the bot is already looking the right way, and keeps the block in hand when the next one is the same.
+
+With several bots, the shared paths described above are used.
+
 ## Recovery
 
 Each bot remembers the order it's carrying out. After a disconnect it reconnects automatically. After a reconnect, a death or a dimension change, it starts that order again by itself.
