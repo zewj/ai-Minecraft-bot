@@ -84,7 +84,7 @@ pub async fn guard(bot: Client, state: State, job: u64, center: Vec3, radius: f6
         // Hurt: stay on the post and let the bot heal; survive still defends it.
         let healthy = bot.health().is_ok_and(|h| h > combat::flee_below_health() + 4.);
         let mob = if equipped && healthy {
-            bot.nearest_entity_by::<&Position, Hostile>(|p: &Position| in_area(center, radius, **p)).ok().flatten()
+            crate::entities::nearest::<&Position, Hostile>(&bot, |p: &Position| in_area(center, radius, **p))
         } else {
             None
         };
@@ -107,10 +107,7 @@ pub async fn guard(bot: Client, state: State, job: u64, center: Vec3, radius: f6
         }
 
         if cfg.guard_pickup && !supply::inventory_full(&bot) {
-            let item = bot
-                .nearest_entity_by::<&Position, With<Item>>(|p: &Position| in_area(center, radius, **p))
-                .ok()
-                .flatten()
+            let item = crate::entities::nearest::<&Position, With<Item>>(&bot, |p: &Position| in_area(center, radius, **p))
                 .filter(|i| !skip_items.contains(&i.id()));
             if let Some(item) = item
                 && let Ok(pos) = item.position()

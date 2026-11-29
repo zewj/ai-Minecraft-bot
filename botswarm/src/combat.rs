@@ -43,6 +43,7 @@ use azalea::{
 };
 
 use crate::{
+    entities::nearest,
     nav::clear_path,
     outbox::say,
     state::{Mode, State},
@@ -301,16 +302,15 @@ fn fight(bot: &Client, state: &State, tick: u64) -> eyre::Result<Option<WalkDire
         state.blocking.store(false, SeqCst);
         return Ok(None);
     }
-    let hostile_within = |range: f64| bot.nearest_entity_by::<&Position, Hostile>(move |p: &Position| me.distance_to(**p) < range);
+    let hostile_within =
+        |range: f64| Ok::<_, eyre::Report>(nearest::<&Position, Hostile>(bot, move |p: &Position| me.distance_to(**p) < range));
     if tick.is_multiple_of(5) {
         let fighting = hostile_within(SHIELD_RANGE + 1.)?.is_some();
         crate::survival::use_potion_if_needed(bot, state, fighting);
     }
-    let creeper = bot.nearest_entity_by::<&Position, (With<Creeper>, Without<Dead>)>(|p: &Position| {
-        me.distance_to(**p) < CREEPER_PANIC_RANGE
-    })?;
+    let creeper = nearest::<&Position, (With<Creeper>, Without<Dead>)>(bot, |p: &Position| me.distance_to(**p) < CREEPER_PANIC_RANGE);
     let ranged_within =
-        |range: f64| bot.nearest_entity_by::<&Position, Ranged>(move |p: &Position| me.distance_to(**p) < range);
+        |range: f64| Ok::<_, eyre::Report>(nearest::<&Position, Ranged>(bot, move |p: &Position| me.distance_to(**p) < range));
     let equipped = well_equipped(bot);
     let hurt = health <= flee_below_health();
     let kite = kite_allowed(bot, state) && equipped && !hurt;
@@ -368,10 +368,10 @@ fn fight(bot: &Client, state: &State, tick: u64) -> eyre::Result<Option<WalkDire
     }
     let moving = kite && !state.fleeing.load(SeqCst) && !bot.is_executing_path();
     let enemy = if moving {
-        bot.nearest_entity_by::<(&Position, &EntityKindComponent), Hostile>(move |(p, kind): (&Position, &EntityKindComponent)| {
+        nearest::<(&Position, &EntityKindComponent), Hostile>(bot, move |(p, kind): (&Position, &EntityKindComponent)| {
             let d = me.distance_to(**p);
             d < SHIELD_RANGE || (d < KITE_RANGE && mob_class(**kind) != MobClass::Melee)
-        })?
+        })
     } else {
         hostile_within(SHIELD_RANGE)?
     };
@@ -382,9 +382,9 @@ fn fight(bot: &Client, state: &State, tick: u64) -> eyre::Result<Option<WalkDire
         // aiming, so a skeleton behind a wall doesn't keep the shield up forever.
         let can_block = equipped && !bot.is_executing_path() && !bot.is_mining();
         let archer = if can_block {
-            bot.nearest_entity_by::<(&Position, &Aggressive), Ranged>(move |(p, aiming): (&Position, &Aggressive)| {
+            nearest::<(&Position, &Aggressive), Ranged>(bot, move |(p, aiming): (&Position, &Aggressive)| {
                 **aiming && me.distance_to(**p) < RANGED_RANGE
-            })?
+            })
         } else {
             None
         };

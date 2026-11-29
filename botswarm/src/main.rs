@@ -23,6 +23,7 @@ mod combat;
 mod commands;
 mod config;
 mod craft;
+mod entities;
 mod farm;
 mod fly;
 mod gamemode;
