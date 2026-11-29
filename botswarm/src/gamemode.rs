@@ -46,10 +46,10 @@ pub fn may_fly(bot: &Client) -> bool {
     bot.component::<PlayerAbilities>().is_ok_and(|a| a.can_fly)
 }
 
-/// Fly instead of walking: creative behaviour, flying enabled in the config, and allowed by
-/// the server.
+/// Fly instead of walking: creative behaviour, flying enabled in the config, allowed by the
+/// server, and not paused after the server kept correcting this bot's flights.
 pub fn should_fly(bot: &Client) -> bool {
-    config::get().creative.fly && creative(bot) && may_fly(bot)
+    config::get().creative.fly && creative(bot) && may_fly(bot) && crate::fly::flight_allowed(bot)
 }
 
 /// Placing against air: always in creative, and in survival only if the config says so.

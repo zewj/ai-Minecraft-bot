@@ -25,6 +25,8 @@ mod config;
 mod farm;
 mod fly;
 mod gamemode;
+mod home;
+mod inventory;
 mod jobs;
 mod mine;
 mod nav;
@@ -112,10 +114,10 @@ async fn main() -> AppExit {
         .await
 }
 
-/// Flight speed from botswarm.toml (vanilla accepts up to about a block per tick).
+/// Flight speed from botswarm.toml: `creative.fly_speed` scales the base speed, capped at what
+/// a vanilla client flies at.
 fn flight_speed(app: &mut azalea::app::App) {
-    let speed = config::get().creative.fly_speed.clamp(0.1, 1.0);
-    app.insert_resource(fly::FlightSpeed { horizontal: speed, vertical: speed * 0.66 });
+    app.insert_resource(fly::FlightSpeed::from_multiplier(config::get().creative.fly_speed));
 }
 
 /// Console output plus, if configured, a log file. `RUST_LOG` overrides the configured level.

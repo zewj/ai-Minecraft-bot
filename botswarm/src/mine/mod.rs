@@ -1,11 +1,19 @@
 //! `mine <blocks> [count]` (and `chop`): find blocks, dig to them, mine them, pick up the
-//! drops. Bots that got the same order share one count and never go for the same block.
+//! drops, then the rest of the vein. Bots that got the same order share one count and never
+//! go for the same block.
+//!
+//! - [`tunnel`]: branch and strip mines, staircases
+//! - [`pattern`]: the geometry behind them (tunnel layouts, stair steps, veins)
+
+mod pattern;
+mod tunnel;
 
 use std::{
     collections::HashSet,
     str::FromStr,
     sync::atomic::{AtomicI64, Ordering::SeqCst},
     sync::Arc,
+    time::Instant,
 };
 
 use azalea::{
@@ -16,17 +24,25 @@ use azalea::{
     prelude::*,
     registry::{builtin::BlockKind, tags::blocks::LOGS, tags::items::PICKAXES},
 };
+pub use pattern::{Pattern, dir_name, parse_dir};
+use pattern::{eta, family};
+pub use tunnel::{branch, facing, stairs};
 
 use crate::{
     combat,
     commands::ReplyTo,
-    gamemode,
+    config, gamemode,
     nav::{self, Opts, Outcome, Target},
     outbox::say,
     state::{State, SwarmState},
     supply,
     survival::eat_if_needed,
 };
+
+const FULL_MSG: &str = "My inventory is full and there's no supply chest with room. Send give, or add one with supply add x y z.";
+
+/// How far (on any axis) from the first block a vein is followed.
+const VEIN_RADIUS: i32 = 8;
 
 pub struct Targets {
     pub label: String,
@@ -100,6 +116,13 @@ impl Quota {
             None => format!("{mined} so far"),
         }
     }
+
+    fn record_one(&self) {
+        self.mined.fetch_add(1, SeqCst);
+        if let Some(r) = &self.remaining {
+            r.fetch_sub(1, SeqCst);
+        }
+    }
 }
 
 /// Pickaxe tier a block needs to drop anything: 1 stone, 2 iron, 3 diamond. Wood and gold
@@ -149,7 +172,10 @@ pub async fn run(bot: Client, state: State, job: u64, targets: Arc<Targets>, quo
     let mut skip = HashSet::new();
     let mut kinds = targets.kinds.clone();
     let mut explored = 0;
+    let mut chunk_waits = 0;
     let mut finished_msg = None;
+    let started = Instant::now();
+    let mined_before = quota.mined.load(SeqCst);
     let online = loop {
         while state.fleeing.load(SeqCst) {
             bot.wait_ticks(10).await;
@@ -164,7 +190,12 @@ pub async fn run(bot: Client, state: State, job: u64, targets: Arc<Targets>, quo
             finished_msg = Some(format!("Done mining {} ({}).", targets.label, quota.progress()));
             break true;
         }
-        *state.activity.lock() = format!("mining {} {}", targets.label, quota.progress());
+        let mut activity = format!("mining {} {}", targets.label, quota.progress());
+        if let Some(r) = &quota.remaining {
+            let done = (quota.mined.load(SeqCst) - mined_before).max(0) as u32;
+            activity += &eta_note(done, done + r.load(SeqCst).max(0) as u32, started);
+        }
+        *state.activity.lock() = activity;
         // Creative players don't get hungry, don't need tools, and get no drops to carry.
         let creative = gamemode::creative(&bot);
         if !creative {
@@ -175,8 +206,8 @@ pub async fn run(bot: Client, state: State, job: u64, targets: Arc<Targets>, quo
             continue;
         }
         if !creative && inventory_full(&bot) {
-            if !supply::deposit(&bot, &state, &keep_going).await {
-                finished_msg = Some("My inventory is full and there's no supply chest with room. Send give, or add one with supply add x y z.".into());
+            if !supply::deposit(&bot, &state, &keep_going).await && keep_going() {
+                finished_msg = Some(FULL_MSG.into());
                 break true;
             }
             continue;
@@ -197,6 +228,15 @@ pub async fn run(bot: Client, state: State, job: u64, targets: Arc<Targets>, quo
 
         let Ok(next) = next_block(&bot, &swarm, &kinds, &skip) else { break false };
         let Some(block) = next else {
+            // Chunks still arriving (just joined, or just walked somewhere new): wait for them
+            // instead of calling the area empty.
+            if !chunks_loaded(&bot) && chunk_waits < 30 {
+                chunk_waits += 1;
+                *state.activity.lock() = format!("waiting for chunks to look for {}", targets.label);
+                bot.wait_ticks(20).await;
+                continue;
+            }
+            chunk_waits = 0;
             // Nothing loaded nearby: wander out in a straight line to load new chunks, like
             // Baritone's mine does, a few times before giving up.
             if explored >= 6 {
@@ -213,15 +253,39 @@ pub async fn run(bot: Client, state: State, job: u64, targets: Arc<Targets>, quo
             continue;
         };
         explored = 0;
+        let kind = bot.world().ok().and_then(|w| w.read().get_block_state(block)).map(BlockKind::from);
         let mined = mine_one(&bot, &state, block, creative, &keep_going).await;
         swarm.claimed.lock().remove(&block);
-        if mined {
-            quota.mined.fetch_add(1, SeqCst);
-            if let Some(r) = &quota.remaining {
-                r.fetch_sub(1, SeqCst);
+        if !mined {
+            if keep_going() {
+                skip.insert(block);
             }
-        } else if keep_going() {
-            skip.insert(block);
+            continue;
+        }
+        quota.record_one();
+        let Some(kind) = kind else { continue };
+        // The rest of the vein (or tree) before looking further afield.
+        let solo = swarm.solo();
+        let vein = vein_around(&bot, block, kind, |p, k| {
+            kinds.contains(&k) && !skip.contains(&p) && (solo || !swarm.claimed.lock().contains(&p))
+        });
+        for b in vein {
+            if quota.done() || !keep_going() {
+                break;
+            }
+            if !solo && !swarm.claimed.lock().insert(b) {
+                continue;
+            }
+            let still = bot.world().is_ok_and(|w| w.read().get_block_state(b).is_some_and(|s| kinds.contains(&BlockKind::from(s))));
+            let ok = still && mine_one(&bot, &state, b, creative, &keep_going).await;
+            if !solo {
+                swarm.claimed.lock().remove(&b);
+            }
+            if ok {
+                quota.record_one();
+            } else if still && keep_going() {
+                skip.insert(b);
+            }
         }
     };
     if state.job.load(SeqCst) == job
@@ -240,6 +304,44 @@ fn inventory_full(bot: &Client) -> bool {
     combat::player_menu(bot).is_some_and(|m| m.slots()[9..=44].iter().all(|i| !i.is_empty()))
 }
 
+/// Whether the chunks around the bot have arrived: its own and those 16 blocks away each way.
+fn chunks_loaded(bot: &Client) -> bool {
+    let (Ok(pos), Ok(world)) = (bot.position(), bot.world()) else { return false };
+    let here = BlockPos::from(pos);
+    let world = world.read();
+    [(0, 0), (16, 0), (-16, 0), (0, 16), (0, -16)]
+        .iter()
+        .all(|(dx, dz)| world.get_block_state(BlockPos::new(here.x + dx, here.y, here.z + dz)).is_some())
+}
+
+/// ", ~3m left" for a status line, or nothing until there's a rate to go by.
+fn eta_note(done: u32, total: u32, started: Instant) -> String {
+    eta(done, total, started.elapsed()).map(|e| format!(", {e}")).unwrap_or_default()
+}
+
+/// After digging: a lagging server can take a few ticks to say the block is gone, so look a
+/// few times before calling it a failure.
+async fn wait_mined(bot: &Client, pos: BlockPos) -> bool {
+    for _ in 0..10 {
+        if bot.world().is_ok_and(|w| w.read().get_block_state(pos).is_some_and(|s| s.is_collision_shape_empty())) {
+            return true;
+        }
+        bot.wait_ticks(1).await;
+    }
+    false
+}
+
+/// The rest of the vein around `start`, a block of `kind` just mined: connected blocks of the
+/// same ore (deepslate or not) that `wanted` accepts, nearest first.
+fn vein_around(bot: &Client, start: BlockPos, kind: BlockKind, wanted: impl Fn(BlockPos, BlockKind) -> bool) -> Vec<BlockPos> {
+    let Ok(world) = bot.world() else { return Vec::new() };
+    let world = world.read();
+    let fam = family(kind);
+    pattern::vein(start, config::get().mining.vein_limit, VEIN_RADIUS, |p| {
+        world.get_block_state(p).map(BlockKind::from).is_some_and(|k| family(k) == fam && wanted(p, k))
+    })
+}
+
 /// Walk (digging if needed) to a block, mine it and pick up the drop. False if unreachable.
 async fn mine_one(bot: &Client, state: &State, block: BlockPos, creative: bool, keep_going: &impl Fn() -> bool) -> bool {
     if nav::go(bot, state, Target::Reach(block), Opts::job(40), keep_going).await != Outcome::Arrived || !keep_going() {
@@ -247,7 +349,7 @@ async fn mine_one(bot: &Client, state: &State, block: BlockPos, creative: bool, 
     }
     bot.look_at(block.center());
     let _ = bot.mine_with_auto_tool(block).await;
-    let gone = bot.world().is_ok_and(|w| w.read().get_block_state(block).is_some_and(|s| s.is_collision_shape_empty()));
+    let gone = wait_mined(bot, block).await;
     if gone && !creative && keep_going() {
         // Step into the hole (or under it, for logs up a tree) so the drop gets picked up.
         let quick = Opts { timeout: std::time::Duration::from_secs(4), ..Opts::job(4) };

@@ -1,25 +1,33 @@
 //! The builder: makes the world match a schematic (or an empty box, for `clear`).
 //!
 //! Every bot on the job repeatedly picks the most useful task near it:
-//! 1. dig out blocks that don't belong, top down, so nothing falls on anyone;
+//! 1. dig out blocks that don't belong (or came out facing the wrong way), top down, so
+//!    nothing falls on anyone;
 //! 2. place missing blocks bottom up, solid blocks before torches and buttons that hang on them;
 //! 3. flip trapdoors, repeaters and comparators into the right setting.
 //!
 //! The whole plan is scanned at most about once a second into a shared candidate list;
-//! each bot then takes the best candidate it can do. Taken tasks are *leased*: if a bot
-//! doesn't finish one in time (it died, disconnected, got distracted by a mob), the task goes
-//! back to the pool. Blocks that keep failing are retried a few times and then given up on,
-//! with the reasons kept for `buildinfo`.
+//! each bot then takes the best candidate it can do. Among equally urgent tasks it takes the
+//! nearest one within reach, so it doesn't move at all; with nothing in reach, it heads for
+//! the spot with the most work around it. Once there, it places every other solid block of
+//! the same layers within reach before moving on (several per tick).
+//!
+//! Taken tasks are *leased*: if a bot doesn't finish one in time (it died, disconnected, got
+//! distracted by a mob), the task goes back to the pool. Blocks that keep failing are retried
+//! a few times and then given up on, with the reasons kept for `buildinfo`.
 //!
 //! In survival, blocks with nothing to place against get a temporary column of scaffolding,
-//! dug out again at the end, and missing materials come from supply chests (one trip fetches
-//! everything still short). In creative, materials appear on demand, the bots fly, and
-//! floating blocks are placed against thin air, so there's no scaffolding.
+//! dug out again at the end (it's recorded in jobs.scaffold, so a build resumed after a
+//! restart still takes it down), and missing materials come from supply chests (one trip
+//! fetches everything still short). In creative, materials appear on demand, the bots fly,
+//! and floating blocks are placed against thin air, so there's no scaffolding.
 //!
 //! - [`classify`]: block categories
+//! - [`progress`]: speed, time left, the layer in progress
 //! - [`worker`]: what one bot does with its tasks
 
 mod classify;
+mod progress;
 mod worker;
 
 use std::{
@@ -28,22 +36,36 @@ use std::{
 };
 
 use azalea::{BlockPos, Vec3, block::BlockState, physics::collision::BlockWithShape, registry::builtin::ItemKind, world::World};
-use classify::{THROWAWAY, auto_block, clearable, is_air, item_for, replaceable, scaffold_column, scaffold_state};
+use classify::{THROWAWAY, auto_block, clearable, is_air, is_scaffold, item_for, replaceable, scaffold_column, scaffold_state};
 use parking_lot::Mutex;
+use progress::{Rate, combined, current_layer, short_duration, time_left};
 pub use worker::{hold, run};
 
-use crate::{config, place};
+use crate::{config, jobs, place};
 
 /// How long a scan of the plan is reused before scanning again.
 const SCAN_EVERY: Duration = Duration::from_millis(750);
 /// A lone bot drops finished tasks from the list itself, so it can rescan far less often.
 const SCAN_EVERY_SOLO: Duration = Duration::from_secs(3);
+/// How far from its eyes a bot works on blocks without moving: a little under placing reach,
+/// so the click on the block's far face is still in reach.
+const WORK_REACH: f64 = place::REACH - 0.3;
+/// Most blocks placed in one go from one spot (more would keep a lease-holder away too long).
+const BATCH_LIMIT: usize = 48;
+/// How many unloaded plan blocks a scan remembers, to send a bot toward the nearest.
+const UNLOADED_SAMPLE: usize = 256;
+/// A bot that asked for work this recently counts as working on the build.
+const WORKER_TIMEOUT: Duration = Duration::from_secs(30);
+/// How often each build logs its speed.
+const RATE_LOG_EVERY: Duration = Duration::from_secs(60);
 
 pub struct Build {
     pub name: String,
     /// The canonical command that started it (also its key in jobs.txt).
     pub key: String,
     plan: Vec<(BlockPos, BlockState)>,
+    /// Plan blocks per layer (y).
+    layers: HashMap<i32, usize>,
     inner: Mutex<Inner>,
 }
 
@@ -75,7 +97,7 @@ enum Task {
     Mine(Key, BlockPos),
     Place(Key, BlockPos, BlockState, ItemKind),
     Toggle(Key, BlockPos),
-    /// Walk toward a part of the build that isn't loaded yet.
+    /// Go toward a part of the build that isn't loaded yet.
     Travel(BlockPos),
     /// Get materials from supply chests.
     Restock(HashMap<ItemKind, u32>),
@@ -84,14 +106,39 @@ enum Task {
     Done,
 }
 
+/// What a finished task did, for the speed figures.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Work {
+    /// Placed or adjusted a block.
+    Placed,
+    Mined,
+}
+
+/// The layer in progress: its height, blocks still needing work, and blocks in the plan.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Layer {
+    y: i32,
+    left: usize,
+    total: usize,
+}
+
 /// The counts behind progress reports.
 #[derive(Clone, Copy, Debug, Default)]
 struct Stats {
     done: usize,
     to_dig: usize,
     to_place: usize,
+    to_toggle: usize,
     floating: usize,
     unloaded: usize,
+    layer: Option<Layer>,
+}
+
+impl Stats {
+    /// Blocks still needing a bot (not counting parts that aren't loaded).
+    fn left(&self) -> usize {
+        self.to_dig + self.to_place + self.to_toggle
+    }
 }
 
 struct Scan {
@@ -101,7 +148,8 @@ struct Scan {
     needed: HashMap<ItemKind, u32>,
     /// Floating blocks with nothing to place against (survival needs scaffolding for these).
     unsupported: Vec<BlockPos>,
-    unloaded: Option<BlockPos>,
+    /// Some of the plan blocks that aren't loaded.
+    unloaded: Vec<BlockPos>,
 }
 
 struct Inner {
@@ -115,34 +163,57 @@ struct Inner {
     failures: HashMap<Key, (u32, Instant, &'static str)>,
     /// How often each failure reason came up.
     reasons: HashMap<&'static str, u32>,
+    /// Tasks whose last click got no answer in time (lag or refusal; a second time counts).
+    unanswered: HashSet<Key>,
     /// Scaffolding the bots put up; dug out at the end.
     scaffold: HashSet<BlockPos>,
     /// Scaffold blocks still to be placed.
     scaffold_todo: Vec<BlockPos>,
     scan: Option<Scan>,
     stats: Stats,
+    placed: Rate,
+    mined: Rate,
+    /// Bots that asked for work, and when they last did.
+    workers: HashMap<String, Instant>,
+    last_rate_log: Instant,
     finished: bool,
     last_reported_pct: u32,
     last_missing_report: Option<Instant>,
 }
 
 impl Build {
+    /// A build of `plan`. Scaffolding a previous run of the same build left up (recorded under
+    /// `key`) is picked up again, so it still comes down at the end.
     pub fn new(name: String, key: String, plan: Vec<(BlockPos, BlockState)>) -> Self {
         let remaining = (0..plan.len()).collect();
+        let mut layers: HashMap<i32, usize> = HashMap::new();
+        for (pos, _) in &plan {
+            *layers.entry(pos.y).or_default() += 1;
+        }
+        let scaffold: HashSet<BlockPos> = jobs::scaffold(&key).into_iter().collect();
+        if !scaffold.is_empty() {
+            tracing::info!(build = %name, blocks = scaffold.len(), "picking up scaffolding from before");
+        }
         Build {
             name,
             key,
             plan,
+            layers,
             inner: Mutex::new(Inner {
                 remaining,
                 verified: false,
                 leases: HashMap::new(),
                 failures: HashMap::new(),
                 reasons: HashMap::new(),
-                scaffold: HashSet::new(),
+                unanswered: HashSet::new(),
+                scaffold,
                 scaffold_todo: Vec::new(),
                 scan: None,
                 stats: Stats::default(),
+                placed: Rate::default(),
+                mined: Rate::default(),
+                workers: HashMap::new(),
+                last_rate_log: Instant::now(),
                 finished: false,
                 last_reported_pct: 0,
                 last_missing_report: None,
@@ -176,17 +247,51 @@ impl Build {
         format!("{}/{}", inner.stats.done.min(self.plan.len()), self.plan.len())
     }
 
+    /// Rough time to finish, from the speed over the last few minutes and the work left.
+    /// `None` until there's a speed to go on.
+    pub fn eta(&self) -> Option<Duration> {
+        let inner = self.inner.lock();
+        let now = Instant::now();
+        let speed = combined(inner.placed.per_minute(now), inner.mined.per_minute(now))?;
+        time_left(inner.stats.left(), speed)
+    }
+
+    /// For `status`: "building house 1234/5000 (24%) ~12m left".
+    fn activity(&self) -> String {
+        let eta = self.eta().map(|d| format!(" ~{} left", short_duration(d))).unwrap_or_default();
+        format!("building {} {} ({}%){eta}", self.name, self.progress(), self.percent())
+    }
+
     fn release(&self, key: Key) {
         self.inner.lock().leases.remove(&key);
     }
 
-    /// A task succeeded: drop it from the shared list right away, so nobody (including this
-    /// bot) picks it again before the next scan notices.
-    fn complete(&self, key: Key) {
+    /// Tasks succeeded: drop them from the shared list right away, so nobody (including this
+    /// bot) picks them again before the next scan notices.
+    fn complete(&self, done: &[(Key, Work)]) {
+        if done.is_empty() {
+            return;
+        }
+        let now = Instant::now();
         let mut inner = self.inner.lock();
-        inner.leases.remove(&key);
+        let (mut placed, mut mined) = (0, 0);
+        for (key, work) in done {
+            inner.leases.remove(key);
+            inner.unanswered.remove(key);
+            match work {
+                Work::Placed => placed += 1,
+                Work::Mined => mined += 1,
+            }
+        }
+        inner.placed.record(now, placed);
+        inner.mined.record(now, mined);
         if let Some(scan) = inner.scan.as_mut() {
-            scan.candidates.retain(|c| c.key != key);
+            if let [(key, _)] = done {
+                scan.candidates.retain(|c| c.key != *key);
+            } else {
+                let keys: HashSet<Key> = done.iter().map(|(k, _)| *k).collect();
+                scan.candidates.retain(|c| !keys.contains(&c.key));
+            }
         }
     }
 
@@ -219,20 +324,38 @@ impl Build {
         }
     }
 
+    /// A click got no answer in time. The first time that's not held against the block: it
+    /// rests a few seconds, and if the server's update was just late, the next scan finds it
+    /// done. If it happens again, it's a failure like any other.
+    fn unanswered(&self, bot: &str, key: Key, pos: BlockPos) {
+        let first = self.inner.lock().unanswered.insert(key);
+        if first {
+            let mut inner = self.inner.lock();
+            let until = Instant::now() + Duration::from_secs(3);
+            inner.failures.entry(key).or_insert((0, until, "waiting for the server")).1 = until;
+        } else {
+            self.failed(bot, key, pos, place::Outcome::Failed.reason(), Duration::from_secs(15));
+        }
+    }
+
     /// Scan the plan: drop finished blocks and list everything workable.
     fn scan(&self, inner: &mut Inner, world: &World) {
         let mut done = HashSet::new();
         let mut candidates = Vec::new();
         let mut needed: HashMap<ItemKind, u32> = HashMap::new();
         let mut unsupported = Vec::new();
-        let mut unloaded: Option<BlockPos> = None;
+        let mut unloaded = Vec::new();
         let mut stats = Stats::default();
+        // Blocks still needing work per layer, for the layer-in-progress report.
+        let (mut dig_layers, mut place_layers): (HashMap<i32, usize>, HashMap<i32, usize>) = Default::default();
         for &i in &inner.remaining {
             let (pos, target) = self.plan[i];
             let key = Key::Plan(i);
             let Some(current) = world.get_block_state(pos) else {
                 stats.unloaded += 1;
-                unloaded.get_or_insert(pos);
+                if unloaded.len() < UNLOADED_SAMPLE {
+                    unloaded.push(pos);
+                }
                 continue;
             };
             let target_air = is_air(target);
@@ -245,12 +368,20 @@ impl Build {
                 continue;
             }
             if !target_air && place::needs_toggle(current, target) {
+                stats.to_toggle += 1;
+                *place_layers.entry(pos.y).or_default() += 1;
                 candidates.push(Candidate { key, pos, kind: Kind::Toggle, class: 2, order: 0 });
                 continue;
             }
+            // The right block in the wrong state (facing, half...; an interrupted run, or
+            // someone else's): clicks can't turn it, so it's dug out and placed again.
+            let wrong_state = !target_air
+                && current.as_block_kind() == target.as_block_kind()
+                && !place::completes_double_slab(current, target);
             // Something in the way that has to go first.
-            if clearable(current) && !replaceable(current) && current.as_block_kind() != target.as_block_kind() {
+            if clearable(current) && ((!replaceable(current) && current.as_block_kind() != target.as_block_kind()) || wrong_state) {
                 stats.to_dig += 1;
+                *dig_layers.entry(pos.y).or_default() += 1;
                 candidates.push(Candidate { key, pos, kind: Kind::Mine, class: 0, order: -(pos.y as i64) });
                 continue;
             }
@@ -262,6 +393,7 @@ impl Build {
                 continue;
             };
             stats.to_place += 1;
+            *place_layers.entry(pos.y).or_default() += 1;
             *needed.entry(item).or_default() += 1;
             let supported = place::has_support(world, pos);
             if !supported {
@@ -274,6 +406,8 @@ impl Build {
         }
         inner.remaining.retain(|i| !done.contains(i));
         stats.done = self.plan.len() - inner.remaining.len();
+        stats.layer = current_layer(&dig_layers, &place_layers)
+            .map(|(y, left)| Layer { y, left, total: self.layers.get(&y).copied().unwrap_or(left) });
 
         // Scaffolding still to put up.
         inner.scaffold_todo.retain(|p| world.get_block_state(*p).is_some_and(replaceable));
@@ -302,6 +436,12 @@ impl Build {
         let max_failures = config::get().build.max_failures;
         let mut inner = self.inner.lock();
         let now = Instant::now();
+        match inner.workers.get_mut(bot) {
+            Some(seen) => *seen = now,
+            None => {
+                inner.workers.insert(bot.to_string(), now);
+            }
+        }
         if !solo {
             let lease = Duration::from_secs(config::get().build.claim_lease_secs);
             inner.leases.retain(|_, (_, since)| since.elapsed() < lease);
@@ -312,44 +452,46 @@ impl Build {
         }
         let throwaway = THROWAWAY.iter().copied().find(|k| inventory.contains_key(k));
         let airplace = creative || config::get().creative.airplace_in_survival;
+        let eye = me.up(1.62);
 
         let inner_ref = &*inner;
-        let usable = |c: &Candidate| {
-            inner_ref.failures.get(&c.key).is_none_or(|(n, until, _)| *n < max_failures && *until <= now)
-                && (solo
-                    || (!inner_ref.leases.contains_key(&c.key)
-                        // Keep out of other bots' space: don't place into them or dig from under them.
-                        && !others.iter().any(|o| {
-                            let feet = BlockPos::from(*o);
-                            feet == c.pos || feet.up(1) == c.pos || feet.down(1) == c.pos
-                        })))
-        };
-        let scan = inner_ref.scan.as_ref().expect("scanned above");
-        let mut best: Option<((u8, i64, f64), Task)> = None;
-        for c in scan.candidates.iter().filter(|c| usable(c)) {
-            let task = match c.kind {
+        let can_take = |c: &Candidate| usable(inner_ref, c, now, max_failures, others, solo);
+        let task_for = |c: &Candidate| -> Option<Task> {
+            Some(match c.kind {
                 Kind::Mine => Task::Mine(c.key, c.pos),
                 Kind::Toggle => Task::Toggle(c.key, c.pos),
                 Kind::Place { target, item, supported } => {
                     let scaffold = matches!(c.key, Key::Scaffold(_));
-                    let item = if scaffold { match throwaway { Some(t) => t, None => continue } } else { item };
+                    let item = if scaffold { throwaway? } else { item };
                     // The cached flag goes stale as neighbours get placed; recheck the cheap way.
                     let supported = supported || place::has_support(world, c.pos);
                     if !(creative || inventory.contains_key(&item)) || !(supported || airplace) {
-                        continue;
+                        return None;
                     }
                     let target = if scaffold { scaffold_state(item) } else { target };
                     Task::Place(c.key, c.pos, target, item)
                 }
-            };
-            // Placement order is y*2 (+1 for hanging blocks); a lone bot takes two layers per band.
-            let order = band(c.order, solo);
-            let score = (c.class, order, c.pos.center().distance_to(me));
-            if best.as_ref().is_none_or(|(s, _)| score.partial_cmp(s).is_some_and(|o| o.is_lt())) {
-                best = Some((score, task));
+            })
+        };
+        let scan = inner_ref.scan.as_ref().expect("scanned above");
+        // The most urgent group of tasks: class (dig, place, toggle), then layer band.
+        let mut rank: Option<(u8, i64)> = None;
+        let mut group: Vec<(BlockPos, Task)> = Vec::new();
+        for c in scan.candidates.iter().filter(|c| can_take(c)) {
+            let r = (c.class, band(c.order, solo));
+            if rank.is_some_and(|best| r > best) {
+                continue;
             }
+            let Some(task) = task_for(c) else { continue };
+            if rank != Some(r) {
+                rank = Some(r);
+                group.clear();
+            }
+            group.push((c.pos, task));
         }
-        if let Some((_, task)) = best {
+        if !group.is_empty() {
+            let positions: Vec<BlockPos> = group.iter().map(|(p, _)| *p).collect();
+            let (_, task) = group.swap_remove(choose(&positions, eye, WORK_REACH));
             if !solo && let Task::Mine(k, _) | Task::Place(k, ..) | Task::Toggle(k, _) = &task {
                 inner.leases.insert(*k, (bot.to_string(), now));
             }
@@ -376,7 +518,7 @@ impl Build {
                 .collect()
         };
         let floating = !scan.unsupported.is_empty() && !creative;
-        let unloaded = scan.unloaded;
+        let unloaded = scan.unloaded.iter().min_by(|a, b| a.center().distance_to(me).total_cmp(&b.center().distance_to(me))).copied();
         let others_busy = !inner.leases.is_empty();
         let work_left = scan.candidates.iter().any(|c| !matches!(c.key, Key::Scaffold(_)) || inner.scaffold_todo.contains(&c.pos));
 
@@ -393,6 +535,10 @@ impl Build {
                 }
                 inner.scaffold_todo = column;
                 inner.scan = None;
+                // Recorded before any of it goes up, so a crash can't leave it unrecorded.
+                let record: Vec<BlockPos> = inner.scaffold.iter().copied().collect();
+                drop(inner);
+                jobs::save_scaffold(&self.key, &record);
                 return Task::Wait;
             }
         }
@@ -406,34 +552,121 @@ impl Build {
             return Task::Wait;
         }
         // Everything placed: take the scaffolding down.
-        let scaffold: Vec<BlockPos> = inner.scaffold.iter().copied().collect();
-        for pos in scaffold {
+        let (task, record) = self.next_scaffold(&mut inner, world, bot, now);
+        let task = match task {
+            Some(task) => task,
+            // Check the whole plan once more before calling it done: blocks can fall, burn or
+            // get broken.
+            None if !inner.verified => {
+                inner.verified = true;
+                inner.remaining = (0..self.plan.len()).collect();
+                inner.scan = None;
+                Task::Wait
+            }
+            None => {
+                inner.finished = true;
+                Task::Done
+            }
+        };
+        drop(inner);
+        if let Some(record) = record {
+            jobs::save_scaffold(&self.key, &record);
+        }
+        task
+    }
+
+    /// The next scaffold block to dig out (or a wait while others do, or a trip to unloaded
+    /// ones); `None` once it's all gone. Only blocks that still look like scaffolding are
+    /// dug: if someone put something else there since, it stays. Also returns the updated
+    /// record if blocks were found gone.
+    fn next_scaffold(&self, inner: &mut Inner, world: &World, bot: &str, now: Instant) -> (Option<Task>, Option<Vec<BlockPos>>) {
+        let mut found = None;
+        let mut leased = false;
+        let mut far = None;
+        let mut gone = Vec::new();
+        for &pos in &inner.scaffold {
             match world.get_block_state(pos) {
-                Some(s) if clearable(s) => {
-                    let key = Key::Scaffold(pos);
-                    if inner.leases.contains_key(&key) {
-                        return Task::Wait;
+                Some(s) if clearable(s) && is_scaffold(s) => {
+                    if inner.leases.contains_key(&Key::Scaffold(pos)) {
+                        leased = true;
+                    } else {
+                        found = Some(pos);
+                        break;
                     }
-                    inner.leases.insert(key, (bot.to_string(), now));
-                    return Task::Mine(key, pos);
                 }
-                _ => {
-                    inner.scaffold.remove(&pos);
-                }
+                Some(_) => gone.push(pos),
+                None => far = Some(pos),
             }
         }
-        if !inner.scaffold.is_empty() {
-            return Task::Wait;
+        for pos in &gone {
+            inner.scaffold.remove(pos);
         }
-        // Check the whole plan once more before calling it done: blocks can fall, burn or get broken.
-        if !inner.verified {
-            inner.verified = true;
-            inner.remaining = (0..self.plan.len()).collect();
-            inner.scan = None;
-            return Task::Wait;
+        let record = (!gone.is_empty()).then(|| inner.scaffold.iter().copied().collect());
+        let task = match (found, far) {
+            (Some(pos), _) => {
+                let key = Key::Scaffold(pos);
+                inner.leases.insert(key, (bot.to_string(), now));
+                Some(Task::Mine(key, pos))
+            }
+            _ if leased => Some(Task::Wait),
+            (None, Some(pos)) => Some(Task::Travel(pos)),
+            (None, None) => None,
+        };
+        (task, record)
+    }
+
+    /// More placements for a bot about to place `first` from where it is: see
+    /// [`batch_candidates`]. Each must be workable now (not failing, not leased, supported or
+    /// placeable against air, and in survival, in the inventory). They're leased like any task.
+    #[allow(clippy::too_many_arguments)]
+    fn batch(
+        &self,
+        world: &World,
+        me: Vec3,
+        first: Key,
+        bot: &str,
+        others: &[Vec3],
+        inventory: &HashMap<ItemKind, u32>,
+        creative: bool,
+        solo: bool,
+    ) -> Vec<(Key, BlockPos, BlockState, ItemKind)> {
+        let max_failures = config::get().build.max_failures;
+        let airplace = creative || config::get().creative.airplace_in_survival;
+        let now = Instant::now();
+        let mut inner = self.inner.lock();
+        let inner_ref = &*inner;
+        let Some(scan) = inner_ref.scan.as_ref() else { return Vec::new() };
+        let Some(lead) = scan.candidates.iter().find(|c| c.key == first) else { return Vec::new() };
+        let mut stock = if creative { HashMap::new() } else { inventory.clone() };
+        if let Kind::Place { item, .. } = lead.kind
+            && let Some(n) = stock.get_mut(&item)
+        {
+            *n = n.saturating_sub(1);
         }
-        inner.finished = true;
-        Task::Done
+        let mut out = Vec::new();
+        for i in batch_candidates(&scan.candidates, lead, me.up(1.62), me, solo) {
+            if out.len() >= BATCH_LIMIT {
+                break;
+            }
+            let c = &scan.candidates[i];
+            let Kind::Place { target, item, supported } = c.kind else { continue };
+            if !usable(inner_ref, c, now, max_failures, others, solo) || !(supported || airplace || place::has_support(world, c.pos)) {
+                continue;
+            }
+            if !creative {
+                match stock.get_mut(&item) {
+                    Some(n) if *n > 0 => *n -= 1,
+                    _ => continue,
+                }
+            }
+            out.push((c.key, c.pos, target, item));
+        }
+        if !solo {
+            for (key, ..) in &out {
+                inner.leases.insert(*key, (bot.to_string(), now));
+            }
+        }
+        out
     }
 
     fn failures_given_up(&self) -> Vec<BlockPos> {
@@ -455,12 +688,37 @@ impl Build {
         if self.plan.is_empty() { 100 } else { (inner.stats.done * 100 / self.plan.len()) as u32 }
     }
 
-    /// `buildinfo`: progress, what's left, what's missing, and why blocks failed.
+    /// Log the build's speed about once a minute while blocks are getting done.
+    fn log_rates(&self) {
+        let now = Instant::now();
+        let mut inner = self.inner.lock();
+        if inner.last_rate_log.elapsed() < RATE_LOG_EVERY {
+            return;
+        }
+        inner.last_rate_log = now;
+        let (placed, mined) = (inner.placed.per_minute(now), inner.mined.per_minute(now));
+        let Some(speed) = combined(placed, mined) else { return };
+        let eta = time_left(inner.stats.left(), speed).map_or_else(|| "unknown".to_string(), short_duration);
+        tracing::info!(
+            build = %self.name,
+            placed_per_min = %format!("{:.1}", placed.unwrap_or(0.)),
+            mined_per_min = %format!("{:.1}", mined.unwrap_or(0.)),
+            done = inner.stats.done,
+            total = self.plan.len(),
+            left = %eta,
+            "build speed"
+        );
+    }
+
+    /// `buildinfo`: progress, the layer in progress, speed and time left, what's missing, and
+    /// why blocks failed.
     pub fn report(&self) -> Vec<String> {
+        let now = Instant::now();
         let inner = self.inner.lock();
         let s = inner.stats;
+        let bots = inner.workers.values().filter(|t| now.saturating_duration_since(**t) < WORKER_TIMEOUT).count();
         let mut lines = vec![format!(
-            "{}: {}/{} done ({}%). To dig {}, to place {}{}{}. {} bot{} working.",
+            "{}: {}/{} done ({}%). To dig {}, to place {}{}{}{}. {} bot{} working.",
             self.name,
             s.done,
             self.plan.len(),
@@ -468,10 +726,28 @@ impl Build {
             s.to_dig,
             s.to_place,
             if s.floating > 0 { format!(" ({} floating)", s.floating) } else { String::new() },
+            if s.to_toggle > 0 { format!(", to adjust {}", s.to_toggle) } else { String::new() },
             if s.unloaded > 0 { format!(", {} not loaded yet", s.unloaded) } else { String::new() },
-            inner.leases.values().map(|(b, _)| b).collect::<HashSet<_>>().len(),
-            if inner.leases.len() == 1 { "" } else { "s" },
+            bots,
+            if bots == 1 { "" } else { "s" },
         )];
+        if let Some(l) = s.layer {
+            lines.push(format!("Layer y={}: {} of {} blocks left.", l.y, l.left, l.total));
+        }
+        let (placed, mined) = (inner.placed.per_minute(now), inner.mined.per_minute(now));
+        lines.push(match combined(placed, mined) {
+            Some(speed) => format!(
+                "Speed: {:.0} placed/min, {:.0} mined/min; {}.",
+                placed.unwrap_or(0.),
+                mined.unwrap_or(0.),
+                match time_left(s.left(), speed) {
+                    Some(d) if d.is_zero() => "almost done".to_string(),
+                    Some(d) => format!("about {} left", short_duration(d)),
+                    None => "no estimate yet".to_string(),
+                }
+            ),
+            None => "Speed: not measured yet.".to_string(),
+        });
         if let Some(scan) = &inner.scan
             && !scan.needed.is_empty()
         {
@@ -485,12 +761,11 @@ impl Build {
             reasons.sort_by(|a, b| b.1.cmp(a.1));
             let list: Vec<String> = reasons.iter().map(|(r, n)| format!("{r} x{n}")).collect();
             let max = config::get().build.max_failures;
-            let given_up: Vec<String> = inner
-                .failures
+            let given_up: Vec<(&Key, &'static str)> = inner.failures.iter().filter(|(_, (n, ..))| *n >= max).map(|(k, (_, _, why))| (k, *why)).collect();
+            let examples: Vec<String> = given_up
                 .iter()
-                .filter(|(_, (n, ..))| *n >= max)
                 .take(3)
-                .map(|(k, (_, _, why))| {
+                .map(|(k, why)| {
                     let p = match k {
                         Key::Plan(i) => self.plan[*i].0,
                         Key::Scaffold(p) => *p,
@@ -501,11 +776,28 @@ impl Build {
             lines.push(format!(
                 "Failures: {}.{}",
                 list.join(", "),
-                if given_up.is_empty() { String::new() } else { format!(" Gave up on e.g. {}", given_up.join("; ")) }
+                if given_up.is_empty() {
+                    String::new()
+                } else {
+                    format!(" Gave up on {} block{}, e.g. {}", given_up.len(), if given_up.len() == 1 { "" } else { "s" }, examples.join("; "))
+                }
             ));
         }
         lines
     }
+}
+
+/// Whether a bot may take this candidate now: not given up on or resting after a failure,
+/// and (with several bots) not leased and not where another bot is.
+fn usable(inner: &Inner, c: &Candidate, now: Instant, max_failures: u32, others: &[Vec3], solo: bool) -> bool {
+    inner.failures.get(&c.key).is_none_or(|(n, until, _)| *n < max_failures && *until <= now)
+        && (solo
+            || (!inner.leases.contains_key(&c.key)
+                // Keep out of other bots' space: don't place into them or dig from under them.
+                && !others.iter().any(|o| {
+                    let feet = BlockPos::from(*o);
+                    feet == c.pos || feet.up(1) == c.pos || feet.down(1) == c.pos
+                })))
 }
 
 /// Sort key within a task class. Several bots keep strict layers; a lone bot treats two
@@ -514,15 +806,105 @@ fn band(order: i64, solo: bool) -> i64 {
     if solo { order.div_euclid(4) } else { order }
 }
 
+/// Of the tasks considered this many nearest are weighed for the work around them.
+const CHOOSE_AMONG: usize = 64;
+/// Blocks of extra travel one more block of work within reach of a task is worth...
+const DENSITY_BONUS: f64 = 0.25;
+/// ...counting at most this many (so a bot never goes more than 6 blocks out of its way).
+const DENSITY_CAP: usize = 24;
+
+/// Which of equally urgent tasks (positions) to do next, from a bot whose eyes are at `eye`:
+/// the nearest one within `reach`, so the bot doesn't move at all; otherwise the one with the
+/// most other tasks within reach of it, unless that's much further than the nearest. A bot
+/// sent there stands among the work and batches it, instead of hopping along its edge.
+fn choose(positions: &[BlockPos], eye: Vec3, reach: f64) -> usize {
+    let dist = |i: usize| eye.distance_to(positions[i].center());
+    let nearest = (0..positions.len()).min_by(|&a, &b| dist(a).total_cmp(&dist(b))).unwrap_or(0);
+    if positions.len() <= 1 || dist(nearest) <= reach {
+        return nearest;
+    }
+    let mut near: Vec<usize> = (0..positions.len()).collect();
+    if near.len() > CHOOSE_AMONG {
+        near.select_nth_unstable_by(CHOOSE_AMONG, |&a, &b| dist(a).total_cmp(&dist(b)));
+        near.truncate(CHOOSE_AMONG);
+    }
+    // Only tasks near the ones weighed can count as their neighbours.
+    let horizon = near.iter().map(|&i| dist(i)).fold(0., f64::max) + reach;
+    let cell = |p: BlockPos| (p.x.div_euclid(5), p.y.div_euclid(5), p.z.div_euclid(5));
+    let mut grid: HashMap<(i32, i32, i32), Vec<BlockPos>> = HashMap::new();
+    for (i, &p) in positions.iter().enumerate() {
+        if dist(i) <= horizon {
+            grid.entry(cell(p)).or_default().push(p);
+        }
+    }
+    let work_around = |p: BlockPos| {
+        let (cx, cy, cz) = cell(p);
+        let mut n = 0;
+        for dx in -1..=1 {
+            for dy in -1..=1 {
+                for dz in -1..=1 {
+                    if let Some(bucket) = grid.get(&(cx + dx, cy + dy, cz + dz)) {
+                        n += bucket.iter().filter(|q| q.center().distance_to(p.center()) <= reach).count();
+                    }
+                }
+            }
+        }
+        n
+    };
+    near.into_iter()
+        .map(|i| (i, dist(i) - DENSITY_BONUS * work_around(positions[i]).min(DENSITY_CAP) as f64))
+        .min_by(|a, b| a.1.total_cmp(&b.1))
+        .map_or(nearest, |(i, _)| i)
+}
+
+/// Candidates that can be placed alongside `first` from where the bot is without changing
+/// anything the build order relies on: placements in the same band (nothing jumps ahead of a
+/// lower layer), solid ones only (torches, buttons and the like wait until what they hang on
+/// is in), not scaffolding, within reach of `eye`, and outside the bot's own space (`feet`).
+/// Nearest first.
+fn batch_candidates(candidates: &[Candidate], first: &Candidate, eye: Vec3, feet: Vec3, solo: bool) -> Vec<usize> {
+    let first_band = band(first.order, solo);
+    let mut picks: Vec<(f64, usize)> = candidates
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| {
+            c.key != first.key
+                && matches!(c.key, Key::Plan(_))
+                && matches!(c.kind, Kind::Place { .. })
+                && c.class == first.class
+                && band(c.order, solo) == first_band
+                && c.order.rem_euclid(2) == 0
+                && !place::overlaps_player(feet, c.pos)
+        })
+        .filter_map(|(i, c)| {
+            let d = eye.distance_to(c.pos.center());
+            (d <= WORK_REACH).then_some((d, i))
+        })
+        .collect();
+    picks.sort_by(|a, b| a.0.total_cmp(&b.0));
+    picks.into_iter().map(|(_, i)| i).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn placing(i: usize, pos: BlockPos, hangs: bool) -> Candidate {
+        Candidate {
+            key: Key::Plan(i),
+            pos,
+            kind: Kind::Place { target: BlockState::AIR, item: ItemKind::Stone, supported: true },
+            class: 1,
+            order: pos.y as i64 * 2 + hangs as i64,
+        }
+    }
 
     #[test]
     fn clear_box_covers_every_block() {
         let b = Build::clear_box("clear".into(), BlockPos::new(2, 0, 0), BlockPos::new(0, 1, 1));
         assert_eq!(b.total(), 3 * 2 * 2);
         assert!(b.plan.iter().all(|(_, s)| is_air(*s)));
+        assert_eq!(b.layers.get(&1), Some(&6));
     }
 
     #[test]
@@ -550,10 +932,17 @@ mod tests {
     fn finished_tasks_leave_the_cached_list() {
         let b = Build::new("t".into(), "t".into(), vec![(BlockPos::new(0, 0, 0), BlockState::AIR)]);
         let c = Candidate { key: Key::Plan(0), pos: BlockPos::new(0, 0, 0), kind: Kind::Mine, class: 0, order: 0 };
+        let d = Candidate { key: Key::Plan(1), pos: BlockPos::new(1, 0, 0), kind: Kind::Mine, class: 0, order: 0 };
+        let e = Candidate { key: Key::Plan(2), pos: BlockPos::new(2, 0, 0), kind: Kind::Mine, class: 0, order: 0 };
         b.inner.lock().scan =
-            Some(Scan { at: Instant::now(), candidates: vec![c], needed: HashMap::new(), unsupported: vec![], unloaded: None });
-        b.complete(Key::Plan(0));
+            Some(Scan { at: Instant::now(), candidates: vec![c, d, e], needed: HashMap::new(), unsupported: vec![], unloaded: vec![] });
+        b.complete(&[(Key::Plan(0), Work::Mined)]);
+        assert_eq!(b.inner.lock().scan.as_ref().unwrap().candidates.len(), 2);
+        b.complete(&[(Key::Plan(1), Work::Mined), (Key::Plan(2), Work::Placed)]);
         assert!(b.inner.lock().scan.as_ref().unwrap().candidates.is_empty());
+        let inner = b.inner.lock();
+        assert_eq!(inner.mined.per_minute(Instant::now()), Some(8.), "two blocks over the 15 s minimum span");
+        assert_eq!(inner.placed.per_minute(Instant::now()), None);
     }
 
     #[test]
@@ -566,5 +955,113 @@ mod tests {
         let report = b.report().join(" ");
         assert!(report.contains("server refused"), "{report}");
         assert!(report.contains("1 2 3"), "{report}");
+        assert!(report.contains("Gave up on 1 block,"), "{report}");
+    }
+
+    #[test]
+    fn a_late_answer_is_not_a_failure_the_first_time() {
+        let b = Build::new("t".into(), "t".into(), vec![(BlockPos::new(0, 0, 0), BlockState::AIR)]);
+        let key = Key::Plan(0);
+        b.unanswered("Bot1", key, BlockPos::new(0, 0, 0));
+        {
+            let inner = b.inner.lock();
+            let (n, until, _) = inner.failures[&key];
+            assert_eq!(n, 0, "no failure counted");
+            assert!(until > Instant::now(), "but it rests a moment");
+            assert!(inner.reasons.is_empty());
+        }
+        b.unanswered("Bot1", key, BlockPos::new(0, 0, 0));
+        assert_eq!(b.inner.lock().failures[&key].0, 1, "the second time it counts");
+        b.complete(&[(key, Work::Placed)]);
+        assert!(b.inner.lock().unanswered.is_empty());
+    }
+
+    #[test]
+    fn report_shows_layer_and_speed() {
+        let b = Build::new("house".into(), "k".into(), vec![]);
+        assert!(b.report().iter().any(|l| l == "Speed: not measured yet."));
+        assert_eq!(b.eta(), None);
+        {
+            let mut inner = b.inner.lock();
+            inner.stats = Stats { to_place: 120, layer: Some(Layer { y: 70, left: 85, total: 144 }), ..Stats::default() };
+            let start = Instant::now() - Duration::from_secs(60);
+            for s in 0..60 {
+                inner.placed.record(start + Duration::from_secs(s), 1);
+            }
+            inner.workers.insert("Bot1".into(), Instant::now());
+        }
+        let report = b.report();
+        assert!(report.iter().any(|l| l == "Layer y=70: 85 of 144 blocks left."), "{report:?}");
+        assert!(report.iter().any(|l| l.starts_with("Speed: 60 placed/min, 0 mined/min; about 2m left")), "{report:?}");
+        assert!(report[0].ends_with("1 bot working."), "{report:?}");
+        let eta = b.eta().unwrap();
+        assert!((115..=125).contains(&eta.as_secs()), "{eta:?}");
+        assert!(b.activity().ends_with("~2m left"), "{}", b.activity());
+    }
+
+    #[test]
+    fn nearest_in_reach_comes_first() {
+        let eye = Vec3::new(0.5, 65.62, 0.5);
+        let positions = [BlockPos::new(3, 64, 0), BlockPos::new(1, 64, 0), BlockPos::new(30, 64, 0)];
+        assert_eq!(choose(&positions, eye, WORK_REACH), 1);
+    }
+
+    #[test]
+    fn out_of_reach_prefers_the_middle_of_the_work() {
+        let eye = Vec3::new(0.5, 65.62, 0.5);
+        // A lone block 8 away, and a 5x5 patch whose near edge is 9 away.
+        let mut positions = vec![BlockPos::new(8, 64, 0)];
+        for x in 9..14 {
+            for z in -2..3 {
+                positions.push(BlockPos::new(x, 64, z + 20));
+            }
+        }
+        // The patch is off to the side (z ~ 20), much further than the lone block: stay near.
+        assert_eq!(choose(&positions, eye, WORK_REACH), 0);
+        // Now the patch is just past the lone block: head for the patch, level with its middle.
+        let mut positions = vec![BlockPos::new(8, 64, 0)];
+        for x in 9..14 {
+            for z in -2..3 {
+                positions.push(BlockPos::new(x, 64, z));
+            }
+        }
+        let pick = positions[choose(&positions, eye, WORK_REACH)];
+        assert!(pick != BlockPos::new(8, 64, 0) && pick.z == 0, "{pick:?}");
+    }
+
+    #[test]
+    fn many_tasks_are_weighed_quickly() {
+        let eye = Vec3::new(0.5, 65.62, 0.5);
+        let positions: Vec<BlockPos> = (0..200).flat_map(|x| (0..200).map(move |z| BlockPos::new(x + 10, 64, z))).collect();
+        let pick = positions[choose(&positions, eye, WORK_REACH)];
+        assert!(pick.x <= 20, "{pick:?}");
+    }
+
+    #[test]
+    fn batches_stay_in_reach_band_and_order() {
+        let feet = Vec3::new(0.5, 65., 0.5);
+        let eye = feet.up(1.62);
+        let first = placing(0, BlockPos::new(2, 64, 0), false);
+        let candidates = vec![
+            first,
+            placing(1, BlockPos::new(1, 64, 0), false),
+            // In the bot's own space.
+            placing(2, BlockPos::new(0, 65, 0), false),
+            // Hangs on something: waits for the normal order.
+            placing(3, BlockPos::new(-1, 64, 0), true),
+            // Out of reach.
+            placing(4, BlockPos::new(9, 64, 0), false),
+            // The layer above shares a lone bot's band, the one after doesn't.
+            placing(5, BlockPos::new(0, 65, 2), false),
+            placing(6, BlockPos::new(0, 66, 1), false),
+            // Digging isn't batched.
+            Candidate { key: Key::Plan(7), pos: BlockPos::new(1, 64, 1), kind: Kind::Mine, class: 0, order: -64 },
+            // Neither is scaffolding.
+            Candidate { key: Key::Scaffold(BlockPos::new(-1, 64, 1)), ..placing(8, BlockPos::new(-1, 64, 1), false) },
+            placing(9, BlockPos::new(2, 64, 2), false),
+        ];
+        assert_eq!(batch_candidates(&candidates, &first, eye, feet, true), vec![5, 1, 9]);
+        // Several bots keep strict layers.
+        assert_eq!(batch_candidates(&candidates, &first, eye, feet, false), vec![1, 9]);
     }
 }

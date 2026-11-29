@@ -16,6 +16,7 @@ pub struct Config {
     pub chat: Chat,
     pub combat: Combat,
     pub log: Log,
+    pub mining: Mining,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -36,15 +37,20 @@ pub struct Creative {
     pub mode: CreativeMode,
     /// Fly instead of walking while in creative.
     pub fly: bool,
-    /// Blocks per tick while flying (vanilla accepts up to about 1).
+    /// Flying speed as a multiple of the base 0.9 blocks per tick. The result is capped at
+    /// 1 block per tick, about a vanilla client's sprint-flying speed.
     pub fly_speed: f64,
+    /// Highest feet y to fly or cruise at (unset: up to the build limit). A target above it
+    /// is still reached.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_flight_altitude: Option<i32>,
     /// Place against thin air in survival too. Vanilla allows it; anti-cheats often don't.
     pub airplace_in_survival: bool,
 }
 
 impl Default for Creative {
     fn default() -> Self {
-        Creative { mode: CreativeMode::Auto, fly: true, fly_speed: 0.9, airplace_in_survival: false }
+        Creative { mode: CreativeMode::Auto, fly: true, fly_speed: 1., max_flight_altitude: None, airplace_in_survival: false }
     }
 }
 
@@ -90,11 +96,14 @@ pub struct Build {
     pub auto_resume: bool,
     /// How many of each missing item to fetch per trip to the supply chests (capped by room).
     pub restock_per_item: u32,
+    /// Blocks placed per tick when several are within reach (each with its own aim). Vanilla
+    /// has no limit; anti-cheat plugins may want 1.
+    pub max_places_per_tick: u32,
 }
 
 impl Default for Build {
     fn default() -> Self {
-        Build { claim_lease_secs: 45, max_failures: 5, auto_resume: true, restock_per_item: 256 }
+        Build { claim_lease_secs: 45, max_failures: 5, auto_resume: true, restock_per_item: 256, max_places_per_tick: 4 }
     }
 }
 
@@ -143,6 +152,30 @@ impl Default for Log {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Mining {
+    /// Blocks in a branch mine's main tunnel, and in each strip mine tunnel.
+    pub branch_length: i32,
+    /// Blocks between side branches (or strip tunnels); 3 leaves two blocks of wall between
+    /// them, so every block is seen from one tunnel or the other.
+    pub branch_spacing: i32,
+    /// Blocks in each side branch, left and right.
+    pub side_branch_length: i32,
+    /// Parallel tunnels in a strip mine.
+    pub strip_count: i32,
+    /// Place a torch every this many blocks of tunnel or stairs (0: never).
+    pub torch_every: i32,
+    /// Most blocks of one ore vein (or tree) taken after mining one of them.
+    pub vein_limit: usize,
+}
+
+impl Default for Mining {
+    fn default() -> Self {
+        Mining { branch_length: 64, branch_spacing: 3, side_branch_length: 16, strip_count: 5, torch_every: 8, vein_limit: 32 }
+    }
+}
+
 static CONFIG: OnceLock<Config> = OnceLock::new();
 
 /// Read (or create) the config file. Call once at startup.
@@ -174,6 +207,9 @@ mod tests {
         let c: Config = toml::from_str("[creative]\nmode = \"on\"\n[build]\nmax_failures = 9\n").unwrap();
         assert_eq!(c.creative.mode, CreativeMode::On);
         assert!(c.creative.fly);
+        assert_eq!(c.creative.max_flight_altitude, None);
+        let capped: Config = toml::from_str("[creative]\nmax_flight_altitude = 200\n").unwrap();
+        assert_eq!(capped.creative.max_flight_altitude, Some(200));
         assert_eq!(c.build.max_failures, 9);
         assert_eq!(c.build.claim_lease_secs, Build::default().claim_lease_secs);
         assert_eq!(c.pathing.stuck_seconds, Pathing::default().stuck_seconds);

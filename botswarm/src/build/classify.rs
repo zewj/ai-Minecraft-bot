@@ -50,6 +50,12 @@ pub fn scaffold_state(item: ItemKind) -> BlockState {
     BlockState::from(BlockKind::from_str(item.to_str()).unwrap_or(BlockKind::Dirt))
 }
 
+/// Whether a block is of a kind the builder uses for scaffolding (anything else at a recorded
+/// scaffold spot was put there since, and is left alone).
+pub fn is_scaffold(s: BlockState) -> bool {
+    THROWAWAY.iter().any(|k| scaffold_state(*k).as_block_kind() == s.as_block_kind())
+}
+
 /// Things a placed block simply replaces: no need to dig them first.
 pub fn replaceable(s: BlockState) -> bool {
     is_air(s)
@@ -110,5 +116,13 @@ mod tests {
         assert!(!clearable(state("water", &[])));
         assert!(replaceable(state("short_grass", &[])));
         assert!(!replaceable(state("dirt", &[])));
+    }
+
+    #[test]
+    fn scaffolding_kinds() {
+        assert_eq!(scaffold_state(ItemKind::Cobblestone).as_block_kind(), BlockKind::Cobblestone);
+        assert!(is_scaffold(state("dirt", &[])));
+        assert!(is_scaffold(state("cobbled_deepslate", &[])));
+        assert!(!is_scaffold(state("oak_planks", &[])));
     }
 }

@@ -24,6 +24,8 @@ pub enum Mode {
     Build,
     Give,
     Farm,
+    /// Supply chest trips and inventory sorting.
+    Items,
 }
 
 impl Mode {
@@ -36,6 +38,7 @@ impl Mode {
             Mode::Build => "build",
             Mode::Give => "give",
             Mode::Farm => "farm",
+            Mode::Items => "items",
         }
     }
 }

@@ -11,7 +11,9 @@ botswarm/accounts.txt
 botswarm/authorized.txt
 botswarm/botswarm.toml
 botswarm/jobs.txt
+botswarm/jobs.scaffold
 botswarm/supply.txt
+botswarm/home.txt
 botswarm/placement_rules.txt
 botswarm/schematics/
 botswarm/PLAN.md

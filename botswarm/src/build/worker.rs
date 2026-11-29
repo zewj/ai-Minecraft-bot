@@ -1,4 +1,5 @@
-//! One bot's share of a build: take a task, go there, do it, report.
+//! One bot's share of a build: take a task, go there (unless it's already within reach), do
+//! it along with everything else that can be placed from the same spot, report.
 
 use std::{
     collections::HashMap,
@@ -6,13 +7,13 @@ use std::{
     time::{Duration, Instant},
 };
 
-use azalea::{BlockPos, prelude::*, registry::builtin::ItemKind};
+use azalea::{BlockPos, block::BlockState, prelude::*, registry::builtin::ItemKind};
 
-use super::{Build, Task, classify::clearable};
+use super::{Build, Key, Task, WORK_REACH, Work, classify::clearable};
 use crate::{
     combat,
     commands::ReplyTo,
-    fly, gamemode, jobs,
+    config, fly, gamemode, jobs,
     nav::{self, Opts, Outcome as NavOutcome, Target},
     outbox::say,
     place,
@@ -20,6 +21,9 @@ use crate::{
     supply,
     survival::{eat_if_needed, is_kept, is_tool},
 };
+
+/// Close enough to an unloaded part of the build for the server to send its chunks.
+const TRAVEL_NEAR: f64 = 16.;
 
 fn inventory_counts(bot: &Client) -> HashMap<ItemKind, u32> {
     let mut counts = HashMap::new();
@@ -100,8 +104,9 @@ pub async fn run(bot: Client, state: State, job: u64, build: Arc<Build>, reply: 
         }
         let (Ok(world), Ok(me)) = (bot.world(), bot.position()) else { break false };
         let creative = gamemode::creative(&bot);
-        *state.activity.lock() = format!("building {} {}", build.name, build.progress());
+        *state.activity.lock() = build.activity();
         report_progress(&build, &tell);
+        build.log_rates();
         if !creative {
             eat_if_needed(bot.clone(), state.clone()).await;
             if last_gear.elapsed() > Duration::from_secs(5) {
@@ -113,6 +118,9 @@ pub async fn run(bot: Client, state: State, job: u64, build: Arc<Build>, reply: 
         let solo = swarm.solo();
         let others = swarm.others(&name);
         let task = build.next(&world.read(), me, &name, &others, &inventory, creative, solo);
+        // Whether the block's chunk is loaded: trouble getting to an unloaded part isn't held
+        // against its blocks (the bot goes there and waits for it instead).
+        let loaded = |pos: BlockPos| world.read().get_block_state(pos).is_some();
         match task {
             Task::Done => {
                 let given_up = build.failures_given_up();
@@ -132,21 +140,33 @@ pub async fn run(bot: Client, state: State, job: u64, build: Arc<Build>, reply: 
                 bot.wait_ticks(20).await;
             }
             Task::Travel(pos) => {
-                *state.activity.lock() = format!("walking to the build site {} {}", build.name, build.progress());
-                nav::go(&bot, &state, Target::Stand(pos, 24.), Opts::job(60), &keep_going).await;
+                *state.activity.lock() = format!("going to an unloaded part of {} {}", build.name, build.progress());
+                if me.distance_to(pos.center()) <= TRAVEL_NEAR {
+                    // Close enough: give the server time to send the chunk.
+                    if creative && fly::is_flying(&bot) {
+                        fly::hover(&bot);
+                    }
+                    bot.wait_ticks(20).await;
+                } else {
+                    nav::go(&bot, &state, Target::Near(pos.center(), TRAVEL_NEAR as f32), Opts::job(60), &keep_going).await;
+                }
             }
             Task::Restock(missing) => restock(&bot, &state, &build, &tell, missing, &keep_going).await,
             Task::Mine(key, pos) => {
-                let walked = nav::go(&bot, &state, Target::Reach(pos), Opts::job(30), &keep_going).await;
+                let walked = if in_reach(&bot, pos) {
+                    NavOutcome::Arrived
+                } else {
+                    nav::go(&bot, &state, Target::Reach(pos), Opts::job(30), &keep_going).await
+                };
                 if walked == NavOutcome::Arrived && keep_going() {
                     bot.look_at(pos.center());
                     let _ = bot.mine_with_auto_tool(pos).await;
                 }
                 let cleared = world.read().get_block_state(pos).is_some_and(|s| !clearable(s));
                 if cleared {
-                    build.complete(key);
+                    build.complete(&[(key, Work::Mined)]);
                 } else {
-                    if keep_going() {
+                    if keep_going() && loaded(pos) {
                         let reason = if walked == NavOutcome::Arrived { "couldn't dig it" } else { "couldn't get there" };
                         build.failed(&name, key, pos, reason, Duration::from_secs(20));
                     }
@@ -154,34 +174,30 @@ pub async fn run(bot: Client, state: State, job: u64, build: Arc<Build>, reply: 
                 }
             }
             Task::Place(key, pos, target, item) => {
-                let outcome = place_one(&bot, &state, &swarm, pos, target, item, &keep_going).await;
-                match outcome {
-                    // Done only if it fully matches; a first slab of a double slab stays listed.
-                    Some(place::Outcome::Placed)
-                        if world.read().get_block_state(pos).is_some_and(|s| place::matches(s, target)) =>
-                    {
-                        build.complete(key);
-                        continue;
+                let arrived = in_reach(&bot, pos)
+                    || nav::go(&bot, &state, Target::Stand(pos, WORK_REACH), Opts::job(30), &keep_going).await == NavOutcome::Arrived;
+                if !arrived || !keep_going() {
+                    if keep_going() && loaded(pos) {
+                        build.failed(&name, key, pos, "couldn't get there", Duration::from_secs(20));
                     }
-                    Some(place::Outcome::Placed) => {}
-                    Some(place::Outcome::Wrong(what)) => {
-                        tracing::info!(build = %build.name, x = pos.x, y = pos.y, z = pos.z, block = place::block_id(target), what, "placed wrong; breaking it to retry");
-                        // Break the wrongly placed block; the next try uses the next rule.
-                        let _ = bot.mine_with_auto_tool(pos).await;
-                    }
-                    Some(place::Outcome::InTheWay) => build.failed(&name, key, pos, place::Outcome::InTheWay.reason(), Duration::from_secs(2)),
-                    Some(other) => build.failed(&name, key, pos, other.reason(), Duration::from_secs(15)),
-                    None if keep_going() => build.failed(&name, key, pos, "couldn't get there", Duration::from_secs(20)),
-                    None => {}
+                    build.release(key);
+                    continue;
                 }
-                build.release(key);
+                // Everything else that can go in from here goes in now, before moving on.
+                let mut blocks = vec![(key, pos, target, item)];
+                if let Ok(here) = bot.position() {
+                    blocks.extend(build.batch(&world.read(), here, key, &name, &others, &inventory, creative, solo));
+                }
+                place_blocks(&bot, &swarm, &build, &name, blocks, &keep_going).await;
             }
             Task::Toggle(key, pos) => {
-                nav::go(&bot, &state, Target::Stand(pos, place::REACH - 0.3), Opts::job(30), &keep_going).await;
+                if !in_reach(&bot, pos) {
+                    nav::go(&bot, &state, Target::Stand(pos, WORK_REACH), Opts::job(30), &keep_going).await;
+                }
                 hold_nothing(&bot).await;
                 let toggled = place::toggle(&bot, pos).await;
                 if toggled && build.matches_now(key, &world.read()) {
-                    build.complete(key);
+                    build.complete(&[(key, Work::Placed)]);
                     continue;
                 }
                 if toggled {
@@ -199,24 +215,72 @@ pub async fn run(bot: Client, state: State, job: u64, build: Arc<Build>, reply: 
     state.end_job(job, online);
 }
 
-/// Get within reach and place one block. `None` if the bot couldn't get there or get the item.
-async fn place_one(
+/// Whether the bot can work on `pos` from where it is, without moving: within reach of its
+/// eyes, and not standing (or hovering) in the block's space.
+fn in_reach(bot: &Client, pos: BlockPos) -> bool {
+    place::eye_pos(bot).is_some_and(|eye| eye.distance_to(pos.center()) <= WORK_REACH) && !place::bot_inside(bot, pos)
+}
+
+/// Place a batch from where the bot is: its own task first, then the rest, grouped by item so
+/// each item is taken in hand once. Settles every result with the build: placed blocks are
+/// done, wrong ones are broken to be placed again, blocks the server hasn't answered for yet
+/// rest a moment (a late answer still counts), and the extra blocks that turn out not to be
+/// placeable from here simply go back to the pool.
+async fn place_blocks(
     bot: &Client,
-    state: &State,
     swarm: &SwarmState,
-    pos: BlockPos,
-    target: azalea::block::BlockState,
-    item: ItemKind,
+    build: &Build,
+    name: &str,
+    blocks: Vec<(Key, BlockPos, BlockState, ItemKind)>,
     keep_going: &impl Fn() -> bool,
-) -> Option<place::Outcome> {
-    let walked = nav::go(bot, state, Target::Stand(pos, place::REACH - 0.3), Opts::job(30), keep_going).await;
-    if walked != NavOutcome::Arrived || !keep_going() {
-        return None;
+) {
+    let Some(&(lead, ..)) = blocks.first() else { return };
+    let per_tick = config::get().build.max_places_per_tick;
+    let mut groups: Vec<(ItemKind, Vec<(Key, BlockPos, BlockState)>)> = Vec::new();
+    for (key, pos, target, item) in blocks {
+        match groups.iter_mut().find(|(i, _)| *i == item) {
+            Some((_, group)) => group.push((key, pos, target)),
+            None => groups.push((item, vec![(key, pos, target)])),
+        }
     }
-    if !hold(bot, item).await {
-        return None;
+    let mut done = Vec::new();
+    for (item, group) in groups {
+        if !keep_going() || !hold(bot, item).await {
+            for &(key, pos, _) in &group {
+                if key == lead && keep_going() {
+                    build.failed(name, key, pos, "couldn't get the item", Duration::from_secs(15));
+                }
+                build.release(key);
+            }
+            continue;
+        }
+        let spots: Vec<(BlockPos, BlockState)> = group.iter().map(|&(_, pos, target)| (pos, target)).collect();
+        let outcomes = place::place_many(bot, &spots, &swarm.placement, per_tick).await;
+        for (&(key, pos, target), outcome) in group.iter().zip(outcomes) {
+            let own = key == lead;
+            match outcome {
+                // Done only if it fully matches; a first slab of a double slab stays listed.
+                place::Outcome::Placed if bot.world().is_ok_and(|w| w.read().get_block_state(pos).is_some_and(|s| place::matches(s, target))) => {
+                    done.push((key, Work::Placed));
+                    continue;
+                }
+                place::Outcome::Placed => {}
+                place::Outcome::Wrong(what) => {
+                    tracing::info!(build = %build.name, x = pos.x, y = pos.y, z = pos.z, block = place::block_id(target), what, "placed wrong; breaking it to retry");
+                    // Break the wrongly placed block; the next try uses the next rule.
+                    let _ = bot.mine_with_auto_tool(pos).await;
+                    build.failed(name, key, pos, outcome.reason(), Duration::from_secs(1));
+                }
+                // The server hasn't answered (yet).
+                place::Outcome::Failed => build.unanswered(name, key, pos),
+                place::Outcome::InTheWay if own => build.failed(name, key, pos, outcome.reason(), Duration::from_secs(2)),
+                other if own => build.failed(name, key, pos, other.reason(), Duration::from_secs(15)),
+                _ => {}
+            }
+            build.release(key);
+        }
     }
-    Some(place::place(bot, pos, target, &swarm.placement).await)
+    build.complete(&done);
 }
 
 /// Fetch everything still short from the supply chests in one trip; if they have nothing,

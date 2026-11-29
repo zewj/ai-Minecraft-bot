@@ -12,15 +12,24 @@
 //!
 //! Plain trips (`come`, follow) only walk at first, so bots never dig through anyone's base
 //! unless they're truly stuck.
+//!
+//! A target in a chunk that hasn't loaded yet isn't a reason to escalate: the bot heads for
+//! the edge of what has loaded and waits there (up to 30 seconds) for more. A failed flight
+//! comes down to the ground under the bot before walking. Trip, planning and correction
+//! counters are summed up by [`metrics_line`] and logged every five minutes.
 
 use std::{
     f64::consts::TAU,
-    sync::atomic::Ordering::SeqCst,
+    sync::{
+        Mutex, PoisonError,
+        atomic::{AtomicU64, Ordering::Relaxed, Ordering::SeqCst},
+    },
     time::{Duration, Instant},
 };
 
 use azalea::{
     BlockPos, Vec3, WalkDirection,
+    core::position::ChunkPos,
     ecs::prelude::*,
     entity::metadata::Player,
     pathfinder::{
@@ -173,29 +182,56 @@ fn opts_for(dig: bool, stage: u8) -> PathfinderOpts {
         .max_timeout(Duration::from_millis(max))
 }
 
-fn start(bot: &Client, target: Target, dig: bool, stage: u8) {
+/// Start (or restart) the walking search. Returns when, to time it.
+fn start(bot: &Client, target: Target, dig: bool, stage: u8) -> Instant {
     // Placement leaves the bot crouched; walking crouched is slow.
     let _ = bot.set_crouching(false);
     pathing::allow_building(bot, dig && config::get().pathing.allow_building);
     bot.start_goto_with_opts(goal_for(bot, target), opts_for(dig, stage));
+    Instant::now()
 }
 
-/// Where to fly for a target, and how close counts.
-fn fly_point(bot: &Client, target: Target) -> Option<(BlockPos, f64)> {
-    let here = BlockPos::from(bot.position().ok()?);
-    Some(match target {
-        Target::Near(p, r) => (BlockPos::from(p), r as f64),
-        Target::Block(b) => (b, 0.5),
-        Target::XZ(x, z) => (BlockPos::new(x, here.y, z), 0.9),
-        Target::Y(y) => (BlockPos::new(here.x, y, here.z), 0.5),
-        // Hover two blocks above (or next to) it: in reach, never inside it.
-        Target::Reach(b) => (b.up(2), 1.5),
-        Target::Stand(b, reach) => (b.up(2), (reach - 2.5).clamp(0.5, 1.5)),
-    })
+/// Where to fly for a target, how close counts, and a cell to keep out of.
+fn fly_point(bot: &Client, target: Target) -> Option<(BlockPos, f64, Option<BlockPos>)> {
+    Some(flight_goal(BlockPos::from(bot.position().ok()?), target))
 }
+
+/// [`fly_point`] for a bot at `here`.
+fn flight_goal(here: BlockPos, target: Target) -> (BlockPos, f64, Option<BlockPos>) {
+    match target {
+        Target::Near(p, r) => (BlockPos::from(p), r as f64, None),
+        Target::Block(b) => (b, 0.5, None),
+        Target::XZ(x, z) => (BlockPos::new(x, here.y, z), 0.9, None),
+        Target::Y(y) => (BlockPos::new(here.x, y, here.z), 0.5, None),
+        // Hover two blocks above (or next to) it: in reach, never inside it.
+        Target::Reach(b) => (b.up(2), 1.5, None),
+        // Hover just above (or beside) the spot, never in it: low enough that most of a layer
+        // around it is in reach too.
+        Target::Stand(b, reach) => (b.up(1), (reach - 2.5).clamp(0.5, 1.5), Some(b)),
+    }
+}
+
+/// The column a target is in (none for a height).
+fn target_column(target: Target) -> Option<(i32, i32)> {
+    match target {
+        Target::Near(p, _) => Some((p.x.floor() as i32, p.z.floor() as i32)),
+        Target::Block(b) | Target::Reach(b) | Target::Stand(b, _) => Some((b.x, b.z)),
+        Target::XZ(x, z) => Some((x, z)),
+        Target::Y(_) => None,
+    }
+}
+
+/// Whether the chunk holding the target has arrived from the server.
+fn target_loaded(bot: &Client, target: Target) -> bool {
+    target_column(target).is_none_or(|(x, z)| bot.world().is_ok_and(|w| w.read().chunks.get(&ChunkPos::new(x >> 4, z >> 4)).is_some()))
+}
+
+/// How long a walk keeps waiting near the edge of the loaded world for the target's chunk.
+const CHUNK_WAIT: Duration = Duration::from_secs(30);
 
 /// Go to `target`. Returns how it went; the bot is left where it got to.
 pub async fn go(bot: &Client, state: &State, target: Target, opts: Opts, keep_going: &impl Fn() -> bool) -> Outcome {
+    let started = Instant::now();
     let outcome = go_inner(bot, state, target, opts, keep_going).await;
     *state.nav_ended.lock() = Some(Instant::now());
     match outcome {
@@ -208,7 +244,10 @@ pub async fn go(bot: &Client, state: &State, target: Target, opts: Opts, keep_go
         Outcome::Stuck => state.set_nav(NavStatus::Stuck),
         _ => {}
     }
-    tracing::debug!(bot = %bot.username(), ?target, ?outcome, "nav");
+    let ms = started.elapsed().as_millis() as u64;
+    METRICS.trip(outcome, ms);
+    tracing::debug!(bot = %bot.username(), ?target, ?outcome, ms, "nav");
+    log_metrics_now_and_then();
     outcome
 }
 
@@ -220,9 +259,9 @@ async fn go_inner(bot: &Client, state: &State, target: Target, opts: Opts, keep_
 
     // Creative: fly straight there; walking is the fallback.
     if opts.fly && gamemode::should_fly(bot) {
-        if let Some((to, within)) = fly_point(bot, target) {
+        if let Some((to, within, keep_out)) = fly_point(bot, target) {
             state.set_nav(NavStatus::Flying);
-            let flew = fly::fly_to(bot, to, within, deadline.saturating_duration_since(Instant::now()), keep_going).await;
+            let flew = fly::fly_to(bot, to, within, keep_out, deadline.saturating_duration_since(Instant::now()), keep_going).await;
             if !keep_going() {
                 return Outcome::Interrupted;
             }
@@ -231,11 +270,16 @@ async fn go_inner(bot: &Client, state: &State, target: Target, opts: Opts, keep_
                 fly::hover(bot);
                 return Outcome::Arrived;
             }
+            if Instant::now() >= deadline {
+                // Out of time, not out of routes: stay up so the next call flies on.
+                return Outcome::TimedOut;
+            }
+            METRICS.flight_fallbacks.fetch_add(1, Relaxed);
             tracing::info!(bot = %bot.username(), ?target, "flight failed; walking instead");
         }
     }
     if fly::is_flying(bot) {
-        fly::land(bot);
+        fly::land_safely(bot, keep_going).await;
     }
     if state.nav() == NavStatus::Flying {
         state.set_nav(NavStatus::Ok);
@@ -252,9 +296,19 @@ async fn go_inner(bot: &Client, state: &State, target: Target, opts: Opts, keep_
     let mut dig = opts.dig || (opts.escalate && state.stuck_stage.load(SeqCst) >= 2);
     // Restarting a search costs CPU; once a second is plenty while the bot isn't stuck.
     let mut last_start = Instant::now();
-    start(bot, target, dig, state.stuck_stage.load(SeqCst));
+    // When the current search started, until it's timed (to the tick).
+    let mut planning = Some(start(bot, target, dig, state.stuck_stage.load(SeqCst)));
+    let mut chunk_wait: Option<Instant> = None;
     loop {
-        bot.wait_ticks(5).await;
+        for _ in 0..5 {
+            bot.wait_ticks(1).await;
+            if let Some(t) = planning
+                && !bot.is_calculating_path()
+            {
+                METRICS.walk_plan(t.elapsed());
+                planning = None;
+            }
+        }
         if !keep_going() {
             return Outcome::Interrupted;
         }
@@ -274,7 +328,19 @@ async fn go_inner(bot: &Client, state: &State, target: Target, opts: Opts, keep_
         if since < stuck_after {
             // The pathfinder finished a partial path (or found nothing yet): keep going.
             if idle && last_start.elapsed() >= Duration::from_secs(1) {
-                start(bot, target, dig, state.stuck_stage.load(SeqCst));
+                planning = Some(start(bot, target, dig, state.stuck_stage.load(SeqCst)));
+                last_start = Instant::now();
+            }
+            continue;
+        }
+
+        // The target's chunk hasn't arrived: the pathfinder can only head for the edge of what
+        // has, and chunks load as the bot gets close. Waiting there isn't being stuck.
+        if !target_loaded(bot, target) && chunk_wait.get_or_insert_with(Instant::now).elapsed() < CHUNK_WAIT {
+            tracing::debug!(bot = %bot.username(), ?target, "waiting for chunks toward the target");
+            *state.last_moved.lock() = Some((pos, Instant::now()));
+            if idle {
+                planning = Some(start(bot, target, dig, state.stuck_stage.load(SeqCst)));
                 last_start = Instant::now();
             }
             continue;
@@ -285,33 +351,153 @@ async fn go_inner(bot: &Client, state: &State, target: Target, opts: Opts, keep_
         *state.last_moved.lock() = Some((pos, Instant::now()));
         tracing::info!(bot = %bot.username(), stage, ?target, "no progress; recovering");
         match stage {
-            1 => start(bot, target, dig, stage),
+            1 => planning = Some(start(bot, target, dig, stage)),
             2 if opts.escalate && !dig => {
                 dig = true;
                 state.set_nav(NavStatus::Stuck);
-                start(bot, target, dig, stage);
+                planning = Some(start(bot, target, dig, stage));
             }
             2 | 3 => {
                 state.set_nav(NavStatus::Stuck);
                 shake_loose(bot).await;
-                start(bot, target, dig, stage);
+                planning = Some(start(bot, target, dig, stage));
             }
             4 if gamemode::should_fly(bot) => {
-                if let Some((to, within)) = fly_point(bot, target) {
+                if let Some((to, within, keep_out)) = fly_point(bot, target) {
                     state.set_nav(NavStatus::Flying);
                     clear_path(bot);
-                    if fly::fly_to(bot, to, within, Duration::from_secs(30), keep_going).await {
+                    if fly::fly_to(bot, to, within, keep_out, Duration::from_secs(30), keep_going).await {
                         fly::hover(bot);
                         return Outcome::Arrived;
                     }
+                    // Walking can't start while flying: come down first.
+                    fly::land_safely(bot, keep_going).await;
+                    state.set_nav(NavStatus::Stuck);
+                    if !keep_going() {
+                        return Outcome::Interrupted;
+                    }
+                    METRICS.flight_fallbacks.fetch_add(1, Relaxed);
                 }
-                start(bot, target, dig, stage);
+                planning = Some(start(bot, target, dig, stage));
             }
             _ => {
                 clear_path(bot);
                 return Outcome::Stuck;
             }
         }
+    }
+}
+
+/// Navigation counters across all bots, for [`metrics_line`].
+struct Metrics {
+    trips: AtomicU64,
+    arrived: AtomicU64,
+    stuck: AtomicU64,
+    timed_out: AtomicU64,
+    trip_ms: AtomicU64,
+    walk_plans: AtomicU64,
+    walk_plan_ms: AtomicU64,
+    flight_plans: AtomicU64,
+    flight_plan_us: AtomicU64,
+    flight_no_route: AtomicU64,
+    /// Flights given up for walking.
+    flight_fallbacks: AtomicU64,
+    corrections_flying: AtomicU64,
+    corrections_walking: AtomicU64,
+}
+
+static METRICS: Metrics = Metrics {
+    trips: AtomicU64::new(0),
+    arrived: AtomicU64::new(0),
+    stuck: AtomicU64::new(0),
+    timed_out: AtomicU64::new(0),
+    trip_ms: AtomicU64::new(0),
+    walk_plans: AtomicU64::new(0),
+    walk_plan_ms: AtomicU64::new(0),
+    flight_plans: AtomicU64::new(0),
+    flight_plan_us: AtomicU64::new(0),
+    flight_no_route: AtomicU64::new(0),
+    flight_fallbacks: AtomicU64::new(0),
+    corrections_flying: AtomicU64::new(0),
+    corrections_walking: AtomicU64::new(0),
+};
+
+/// How often the counters go to the log.
+const METRICS_EVERY: Duration = Duration::from_secs(300);
+static METRICS_LOGGED: Mutex<Option<Instant>> = Mutex::new(None);
+
+impl Metrics {
+    fn trip(&self, outcome: Outcome, ms: u64) {
+        self.trips.fetch_add(1, Relaxed);
+        self.trip_ms.fetch_add(ms, Relaxed);
+        match outcome {
+            Outcome::Arrived => &self.arrived,
+            Outcome::Stuck => &self.stuck,
+            Outcome::TimedOut => &self.timed_out,
+            Outcome::Interrupted => return,
+        }
+        .fetch_add(1, Relaxed);
+    }
+
+    fn walk_plan(&self, took: Duration) {
+        self.walk_plans.fetch_add(1, Relaxed);
+        self.walk_plan_ms.fetch_add(took.as_millis() as u64, Relaxed);
+    }
+}
+
+/// Count one flight planning step (fly.rs) and how long it took.
+pub(crate) fn record_flight_plan(ms: f64, found: bool) {
+    METRICS.flight_plans.fetch_add(1, Relaxed);
+    METRICS.flight_plan_us.fetch_add((ms * 1000.) as u64, Relaxed);
+    if !found {
+        METRICS.flight_no_route.fetch_add(1, Relaxed);
+    }
+}
+
+/// Count a server correction of a bot's movement (fly.rs notices them).
+pub(crate) fn record_correction(flying: bool) {
+    if flying { &METRICS.corrections_flying } else { &METRICS.corrections_walking }.fetch_add(1, Relaxed);
+}
+
+fn average(total: u64, count: u64) -> f64 {
+    if count == 0 { 0. } else { total as f64 / count as f64 }
+}
+
+/// One line summing up navigation since startup, all bots together: trips and how they ended,
+/// average trip and planning times, flights given up for walking, and server corrections.
+pub fn metrics_line() -> String {
+    let m = &METRICS;
+    let get = |counter: &AtomicU64| counter.load(Relaxed);
+    let trips = get(&m.trips);
+    format!(
+        "nav: {trips} trips ({} arrived, {} stuck, {} timed out), avg {:.1}s; walk plans {} avg {:.0}ms; \
+         flight plans {} avg {:.1}ms, {} without a route; {} flights fell back to walking; \
+         corrections {} flying, {} walking",
+        get(&m.arrived),
+        get(&m.stuck),
+        get(&m.timed_out),
+        average(get(&m.trip_ms), trips) / 1000.,
+        get(&m.walk_plans),
+        average(get(&m.walk_plan_ms), get(&m.walk_plans)),
+        get(&m.flight_plans),
+        average(get(&m.flight_plan_us), get(&m.flight_plans)) / 1000.,
+        get(&m.flight_no_route),
+        get(&m.flight_fallbacks),
+        get(&m.corrections_flying),
+        get(&m.corrections_walking),
+    )
+}
+
+/// Log [`metrics_line`] every few minutes, from whichever trip ends after the time is up.
+fn log_metrics_now_and_then() {
+    let mut logged = METRICS_LOGGED.lock().unwrap_or_else(PoisonError::into_inner);
+    match *logged {
+        None => *logged = Some(Instant::now()),
+        Some(t) if t.elapsed() >= METRICS_EVERY => {
+            *logged = Some(Instant::now());
+            tracing::info!("{}", metrics_line());
+        }
+        Some(_) => {}
     }
 }
 
@@ -491,5 +677,44 @@ mod tests {
         let y = NavGoal::new(Target::Y(12), None, vec![]);
         assert!(y.success(BlockPos::new(-40, 12, 9)));
         assert!(y.heuristic(BlockPos::new(0, 20, 0)) > 0.);
+    }
+
+    #[test]
+    fn every_hover_cell_for_placing_counts_as_arrived() {
+        // Builders stand within place::REACH - 0.3; every cell flying may end in must satisfy
+        // the Stand goal, or a finished flight would be followed by walking.
+        let b = BlockPos::new(0, 64, 0);
+        let target = Target::Stand(b, 4.);
+        let g = NavGoal::new(target, None, vec![]);
+        let (to, within, keep_out) = flight_goal(BlockPos::new(30, 90, 30), target);
+        for x in -2..=2 {
+            for y in -2..=2 {
+                for z in -2..=2 {
+                    let n = to + BlockPos::new(x, y, z);
+                    if Some(n) != keep_out && n.center().distance_to(to.center()) <= within {
+                        assert!(g.success(n), "{n:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn nav_target_columns() {
+        assert_eq!(target_column(Target::Near(Vec3::new(-0.5, 70., 33.9), 2.)), Some((-1, 33)));
+        assert_eq!(target_column(Target::Stand(BlockPos::new(4, 60, -9), 4.)), Some((4, -9)));
+        assert_eq!(target_column(Target::XZ(100, -200)), Some((100, -200)));
+        assert_eq!(target_column(Target::Y(12)), None);
+    }
+
+    #[test]
+    fn nav_metrics_line_counts() {
+        assert_eq!(average(10, 0), 0.);
+        assert_eq!(average(10, 4), 2.5);
+        record_flight_plan(2.5, false);
+        record_correction(true);
+        let line = metrics_line();
+        assert!(line.starts_with("nav: "), "{line}");
+        assert!(line.contains("without a route") && line.contains("corrections"), "{line}");
     }
 }

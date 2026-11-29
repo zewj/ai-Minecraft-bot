@@ -13,12 +13,12 @@ use azalea::{BlockPos, Vec3, client_chat::ChatPacket, prelude::*};
 use crate::{
     SCHEMATICS,
     auth::{Role, valid_player_name},
-    build, farm, gamemode, jobs, mine,
+    build, farm, gamemode, home, inventory, jobs, mine,
     nav::{self, Opts, Target, find_player, stop},
     outbox::{self, add_watcher, say},
     schematic::{self, Mirror, Transform},
     state::{CreativeOverride, Mode, SavedOrder, State, SwarmState},
-    survival,
+    supply, survival,
     upload::{self, Answer},
 };
 
@@ -151,9 +151,11 @@ struct Order<'a> {
     sender: String,
 }
 
-const HELP: &str = "Commands: status stop come [x y z] | follow [player] | goto x y z / x z / y | mine <blocks|alias> [count] | chop | \
-    farm [radius] | give [player] | build <file> [x y z] [rot=90] [mirror=lr|fb] | clear x1 y1 z1 x2 y2 z2 | resume | buildinfo | \
-    supply add|remove x y z, list, clear | creative auto|on|off | materials <file> | schematics | bots | auth/unauth <player> | authlist";
+const HELP: &str = "Commands: status stop come [x y z] | follow [player] | goto x y z / x z / y / player <name> | home, sethome [x y z] | \
+    mine <blocks|alias> [count] | mine here [branch|strip] [north|south|east|west] | mine stairs y=<level> | chop | farm [radius] | \
+    give [player] | deposit [item] [count] | withdraw <item> [count] | sort | build <file> [x y z] [rot=90] [mirror=lr|fb] | \
+    clear x1 y1 z1 x2 y2 z2 | resume | buildinfo | supply add|remove x y z, list, clear | creative auto|on|off | materials <file> | \
+    schematics | bots | auth/unauth <player> | authlist";
 
 impl Order<'_> {
     fn is_leader(&self) -> bool {
@@ -209,8 +211,10 @@ impl Order<'_> {
                 self.reply.send_either(state, &machine, &human);
             }
             "stop" => {
-                stop(bot, state);
-                crate::fly::land(bot);
+                let job = stop(bot, state);
+                // Come down gently: dropping from height would hurt a survival bot allowed to fly.
+                let (bot, state) = (bot.clone(), state.clone());
+                tokio::spawn(async move { crate::fly::land_safely(&bot, &|| state.job.load(SeqCst) == job).await });
                 self.ack("Stopped.");
             }
             "come" => {
@@ -225,6 +229,18 @@ impl Order<'_> {
                 let job = self.new_job(&command, Mode::Goto);
                 self.ack("On my way.");
                 tokio::spawn(nav::trip(bot.clone(), state.clone(), job, Target::Near(target, 2.), Opts::walk(0), self.job_reply()));
+            }
+            "goto" if args.first().is_some_and(|a| a.eq_ignore_ascii_case("player")) => {
+                let Some(&name) = args.get(1) else { eyre::bail!("goto player <name>") };
+                if !valid_player_name(name) {
+                    eyre::bail!("that isn't a player name");
+                }
+                let Some(at) = find_player(bot, name).and_then(|p| p.position().ok()) else {
+                    eyre::bail!("I can't see {name}; send their coordinates: goto x y z")
+                };
+                let job = self.new_job(&format!("goto player {name}"), Mode::Goto);
+                self.ack(&format!("Going to {name}."));
+                tokio::spawn(nav::trip(bot.clone(), state.clone(), job, Target::Near(at, 2.), Opts::job(0), self.job_reply()));
             }
             "goto" => {
                 let target = match parse_coords(&args)? {
@@ -249,6 +265,43 @@ impl Order<'_> {
                 *state.follow_target.lock() = Some(target.to_string());
                 self.ack(&format!("Following {target}."));
                 tokio::spawn(nav::follow(bot.clone(), state.clone(), job));
+            }
+            "mine" if args.first().is_some_and(|a| a.eq_ignore_ascii_case("here")) => {
+                let mut pattern = mine::Pattern::Branch;
+                let mut dir = None;
+                let mut coords = Vec::new();
+                for arg in &args[1..] {
+                    if let Some(p) = mine::Pattern::parse(&arg.to_ascii_lowercase()) {
+                        pattern = p;
+                    } else if let Some(d) = mine::parse_dir(arg) {
+                        dir = Some(d);
+                    } else {
+                        coords.push(*arg);
+                    }
+                }
+                let origin = match parse_coords(&coords)? {
+                    Some(Coords::Xyz(x, y, z)) => BlockPos::new(x, y, z),
+                    Some(_) => eyre::bail!("mine here [branch|strip] [x y z] [north|south|east|west]"),
+                    None => BlockPos::from(bot.position()?),
+                };
+                let dir = dir.unwrap_or_else(|| mine::facing(bot));
+                // Canonical form, so a reconnect resumes the same tunnels.
+                let command = format!("mine here {} {} {} {} {}", pattern.name(), origin.x, origin.y, origin.z, mine::dir_name(dir));
+                let job = self.new_job(&command, Mode::Mine);
+                self.ack(&format!("Starting a {} mine heading {}.", pattern.name(), mine::dir_name(dir)));
+                tokio::spawn(mine::branch(bot.clone(), state.clone(), job, origin, dir, pattern, self.job_reply()));
+            }
+            "mine" if args.first().is_some_and(|a| a.eq_ignore_ascii_case("stairs")) => {
+                let y = args
+                    .get(1)
+                    .and_then(|a| a.strip_prefix("y=").unwrap_or(a).parse::<i32>().ok())
+                    .ok_or_else(|| eyre::eyre!("mine stairs y=<level>"))?;
+                if !(-64..=320).contains(&y) {
+                    eyre::bail!("y must be between -64 and 320");
+                }
+                let job = self.new_job(&format!("mine stairs y={y}"), Mode::Mine);
+                self.ack(&format!("Digging stairs to y={y}."));
+                tokio::spawn(mine::stairs(bot.clone(), state.clone(), job, y, self.job_reply()));
             }
             "chop" => self.mine("chop", "logs", None)?,
             "mine" => {
@@ -276,6 +329,49 @@ impl Order<'_> {
                 let job = self.new_job(&format!("give {to}"), Mode::Give);
                 self.ack(&format!("Bringing {to} what I've got."));
                 tokio::spawn(survival::give_items(bot.clone(), state.clone(), job, to, self.reply.clone()));
+            }
+            "sethome" => {
+                let pos = match parse_coords(&args)? {
+                    Some(Coords::Xyz(x, y, z)) => BlockPos::new(x, y, z),
+                    Some(_) => eyre::bail!("sethome x y z, or nothing for where I stand"),
+                    None => BlockPos::from(bot.position()?),
+                };
+                if self.once() {
+                    home::set(pos)?;
+                    self.reply.send(state, &format!("Home set to {} {} {}.", pos.x, pos.y, pos.z));
+                }
+            }
+            "home" => {
+                let Some(pos) = home::get() else { eyre::bail!("no home yet; set one with sethome [x y z]") };
+                let job = self.new_job("home", Mode::Goto);
+                self.ack("Going home.");
+                tokio::spawn(nav::trip(bot.clone(), state.clone(), job, Target::Block(pos), Opts::job(0), self.job_reply()));
+            }
+            "deposit" => {
+                let item = args.first().map(|a| inventory::parse_item(a)).transpose()?;
+                let count = match args.get(1) {
+                    Some(c) => Some(c.parse::<u32>().ok().filter(|&c| c > 0).ok_or_else(|| eyre::eyre!("count must be a positive number"))?),
+                    None => None,
+                };
+                let job = self.new_job(command, Mode::Items);
+                tokio::spawn(supply::deposit_job(bot.clone(), state.clone(), job, item, count, self.reply.clone()));
+            }
+            "withdraw" => {
+                let Some(item) = args.first() else { eyre::bail!("withdraw <item> [count]") };
+                let item = inventory::parse_item(item)?;
+                let count = match args.get(1) {
+                    Some(c) => c.parse::<u32>().ok().filter(|&c| (1..=2304).contains(&c)).ok_or_else(|| eyre::eyre!("count must be 1 to 2304"))?,
+                    None => {
+                        use azalea::registry::item::MaxStackSizeExt;
+                        item.max_stack_size() as u32
+                    }
+                };
+                let job = self.new_job(command, Mode::Items);
+                tokio::spawn(supply::withdraw_job(bot.clone(), state.clone(), job, item, count, self.reply.clone()));
+            }
+            "sort" => {
+                let job = self.new_job(command, Mode::Items);
+                tokio::spawn(inventory::sort_job(bot.clone(), state.clone(), job, self.reply.clone()));
             }
             "build" => self.build(&args)?,
             "clear" => {

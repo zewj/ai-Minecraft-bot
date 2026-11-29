@@ -91,13 +91,13 @@ pub fn is_tool(item: &ItemStack) -> bool {
     [&SWORDS, &AXES, &PICKAXES, &SHOVELS, &HOES].iter().any(|tag| tag.contains(&kind))
 }
 
-/// Gear and food the bot needs for itself; everything else is loot for the owner.
+/// Gear, food and torches the bot needs for itself; everything else is loot for the owner.
 pub fn is_kept(item: &ItemStack) -> bool {
     let kind = item.kind();
     is_tool(item)
         || item.get_component::<Food>().is_some()
         || item.get_component::<Equippable>().is_some()
-        || matches!(kind, ItemKind::Shield | ItemKind::TotemOfUndying)
+        || matches!(kind, ItemKind::Shield | ItemKind::TotemOfUndying | ItemKind::Torch)
 }
 
 /// Walk to a player and throw them every item that isn't gear or food.

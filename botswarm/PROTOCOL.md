@@ -18,17 +18,25 @@ Everything travels through normal Minecraft chat, so it works on any server with
 | `come [x y z]` | any | Walk to the sender, or to the given coordinates |
 | `follow [player]` | any | Follow the sender, or the named player |
 | `goto x y z` / `goto x z` / `goto y` | any | Baritone-style goto: digs, pillars and bridges if it has to |
+| `goto player <name>` | any | Go to the named player's current position (they must be within the bot's view distance) |
+| `sethome [x y z]` | any | Save the home position (default: where the bot stands). One home shared by every bot, kept in `home.txt`. |
+| `home` | any | Go to the saved home |
 | `mine <targets> [count]` | any | Mine blocks and collect the drops. `<targets>` is a comma-separated list of block ids (`diamond_ore,deepslate_diamond_ore`) or an alias (`logs`, `ores`, `diamonds`, `iron`, `coal`, `gold`, `redstone`, `lapis`, `emerald`, `copper`, `quartz`, `debris`, `stone`). `count` defaults to unlimited (stops when the inventory is full). |
+| `mine here [branch\|strip] [x y z] [north\|south\|east\|west]` | any | Branch mine (main tunnel with side branches left and right) or strip mine (parallel tunnels to the right), starting at x y z (default: the bot's position) and heading the given way (default: where the bot faces). Remembered as `mine here <pattern> x y z <dir>`, so a reconnect resumes it. Mines exposed ores with their veins and places torches it carries. |
+| `mine stairs y=<level>` | any | Dig a safe 1-wide staircase down or up to that height, in the direction the bot faces |
 | `chop` | any | Same as `mine logs` |
 | `farm [radius]` | any | Harvest ripe crops (wheat, carrots, potatoes, beetroots, nether wart) within `radius` blocks (default 16, at most 48) of where the order was given, and replant them. Keeps going until `stop`. |
 | `give [player]` | any | Walk to the player (default: the sender) and throw them everything that isn't gear or food |
+| `deposit [item] [count]` | any | Put items into the supply chests, nearest first. No item: everything that isn't gear or food. With an item: that item, up to `count` (default all). |
+| `withdraw <item> [count]` | any | Take up to `count` (default one stack, at most 2304) of an item from the supply chests |
+| `sort` | any | Sort the 27 storage slots: merge partial stacks, then gear, food, blocks, everything else, by name. The hotbar is not touched. |
 | `build <file> [x y z] [rot=0\|90\|180\|270] [mirror=none\|lr\|fb]` | any | Build `schematics/<file>.litematic` with its origin at x y z (default: the sender's feet). `rot` is clockwise, and `mirror` applies before rotation, the same as Litematica's placement. Every bot that receives the command helps. |
 | `clear x1 y1 z1 x2 y2 z2` | any | Dig out everything in the box |
 | `resume` | any | Start the saved builds again. Builds are saved to `jobs.txt` until they finish, so they survive `stop`, crashes and restarts. With `auto_resume` in botswarm.toml, a restart picks them up by itself. |
 | `resume clear` | any | Forget every saved build |
-| `buildinfo` | any | Progress of each running build: blocks done, still to dig and place, floating blocks, materials still needed, and failure reasons, including a few blocks it gave up on |
+| `buildinfo` | any | Progress of each running build: blocks done, still to dig, place and adjust, floating and not-yet-loaded blocks, the current layer, speed in blocks per minute with a rough time left, materials still needed, and failure reasons, including a few blocks it gave up on |
 | `creative auto\|on\|off` | any | Creative behaviour: `auto` follows the server's gamemode, `on` and `off` force it. In creative the bots fly, conjure any block, place against air and skip scaffolding, restocking, eating and fleeing. |
-| `supply add x y z` / `supply remove x y z` / `supply list` / `supply clear` | any | Chests the builder restocks from |
+| `supply add x y z` / `supply remove x y z` / `supply list` / `supply clear` | any | Chests the builder restocks from, miners drop loot into, and `deposit`/`withdraw` use |
 | `materials <file>` | any | Material list of a schematic |
 | `schematics` | any | List the schematic files the bots have |
 | `bots` | any | The leader replies with the bot names and the sender's role |
