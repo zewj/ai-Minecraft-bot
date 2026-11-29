@@ -495,12 +495,35 @@ pub async fn mine_block(bot: &Client, pos: BlockPos) -> bool {
         }
         bot.mine(pos).await;
     }
-    // The break is predicted locally; wait for the server to agree (lag tolerance).
-    for _ in 0..10 {
+    finish_digging(bot, pos, before).await
+}
+
+/// After the first try at a block: wait for the server to confirm the break, and if the dig
+/// stopped short (the bot turned to face a mob, ate, or the server lagged and put the block
+/// back), look at it again and keep digging. Gives up after a few tries or half a minute.
+async fn finish_digging(bot: &Client, pos: BlockPos, before: BlockState) -> bool {
+    const TRIES: u32 = 5;
+    let started = std::time::Instant::now();
+    for attempt in 1..=TRIES {
+        // A break is predicted locally; give the server a second to agree.
+        for _ in 0..20 {
+            if block_gone(bot, pos, before) {
+                return true;
+            }
+            bot.wait_ticks(1).await;
+        }
         if block_gone(bot, pos, before) {
             return true;
         }
+        // Something else is there now (gravel fell in, a player placed a block): not ours to fight.
+        let now = bot.world().ok().and_then(|w| w.read().get_block_state(pos));
+        if now != Some(before) || attempt == TRIES || started.elapsed() > std::time::Duration::from_secs(30) {
+            break;
+        }
+        tracing::debug!(bot = %bot.username(), x = pos.x, y = pos.y, z = pos.z, attempt, "dig stopped early; digging again");
+        bot.look_at(pos.center());
         bot.wait_ticks(1).await;
+        bot.mine(pos).await;
     }
     block_gone(bot, pos, before)
 }
