@@ -166,6 +166,8 @@ pub fn decode_c14(data: &str, len: usize) -> Option<Vec<u8>> {
     Some(out)
 }
 
+/// The mod's encoder, here to test the decoder against.
+#[cfg(test)]
 pub fn encode_c14(data: &[u8]) -> String {
     let mut out = String::new();
     let (mut acc, mut bits) = (0u32, 0u32);

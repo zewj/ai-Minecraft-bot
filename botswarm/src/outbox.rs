@@ -64,9 +64,63 @@ pub fn flush(bot: &Client, state: &State, tick: u64) {
     }
     if let Some(line) = state.outbox.lock().pop_front() {
         tracing::debug!(bot = %bot.username(), "say: {line}");
-        bot.chat(line);
+        match line.strip_prefix("/msg ").and_then(|rest| rest.split_once(' ')) {
+            Some((name, text)) => whisper(bot, name, text),
+            None => bot.chat(line),
+        }
         state.last_sent_tick.store(tick, SeqCst);
     }
+}
+
+/// Send `/msg name text` with its message signed, the way the vanilla client does. Azalea
+/// sends every command unsigned, and servers refuse an unsigned `/msg` ("The command had
+/// unexpected or missing command argument signatures"). Without a signing key (offline-mode
+/// servers) it goes out unsigned, which those servers accept.
+fn whisper(bot: &Client, name: &str, text: &str) {
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    use azalea::{
+        account::Account,
+        chat_signing::ChatSigningSession,
+        client_chat::handler::create_signature,
+        protocol::packets::game::{
+            ServerboundChatCommand, ServerboundChatCommandSigned, s_chat::LastSeenMessagesUpdate,
+            s_chat_command_signed::ArgumentSignature,
+        },
+    };
+
+    // The same clean-up azalea gives chat: no control characters or section signs.
+    let text: String = text.chars().filter(|c| !matches!(c, '\x00'..='\x1F' | '\x7F' | '§')).collect();
+    let command = format!("msg {name} {text}");
+    let timestamp = SystemTime::now();
+    let salt = salt();
+    let signature = {
+        let mut ecs = bot.ecs.write();
+        let mut query = ecs.query::<(&Account, &mut ChatSigningSession)>();
+        match query.get_mut(&mut ecs, bot.entity) {
+            Ok((account, mut session)) if account.certs().is_some() => {
+                Some(create_signature(account, &mut session, salt, timestamp, &text))
+            }
+            _ => None,
+        }
+    };
+    match signature {
+        Some(signature) => bot.write_packet(ServerboundChatCommandSigned {
+            command,
+            timestamp: timestamp.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64),
+            salt,
+            // Vanilla's `msg` command calls its signed argument "message".
+            argument_signatures: vec![ArgumentSignature { name: "message".into(), signature }],
+            last_seen_messages: LastSeenMessagesUpdate::default(),
+        }),
+        None => bot.write_packet(ServerboundChatCommand { command }),
+    }
+}
+
+/// A random salt for a signed message.
+fn salt() -> u64 {
+    use std::hash::{BuildHasher, RandomState};
+    RandomState::new().hash_one(std::time::SystemTime::now())
 }
 
 /// Remember a mod user, so status gets pushed to them.

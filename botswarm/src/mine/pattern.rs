@@ -182,7 +182,9 @@ pub fn stair_step(from: BlockPos, dir: Dir, down: bool) -> StairStep {
     }
 }
 
-/// A straight staircase from `start` to `target_y`.
+/// A straight staircase from `start` to `target_y` (the stairs job takes one step at a time
+/// with [`stair_step`]; this checks a whole run of them).
+#[cfg(test)]
 pub fn stair_plan(start: BlockPos, dir: Dir, target_y: i32) -> Vec<StairStep> {
     let mut steps = Vec::new();
     let mut feet = start;
