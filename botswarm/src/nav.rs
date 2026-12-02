@@ -76,9 +76,6 @@ pub enum Target {
     Surface,
     /// This many blocks the way the bot faces when the trip starts (Baritone's `#thisway`).
     Forward(i32),
-    /// Feet or head in any of these blocks (Baritone's GoalComposite of GoalTwoBlocks): with
-    /// digging allowed the path mines its way into the nearest one.
-    Composite(Vec<BlockPos>),
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -220,7 +217,6 @@ impl Goal for NavGoal {
             }),
             // Made into a column before the trip starts (see `resolve`).
             Target::Forward(_) => 0.,
-            Target::Composite(blocks) => blocks.iter().map(|b| BlockPosGoal(*b).heuristic(n)).fold(f32::INFINITY, f32::min),
         }
     }
 
@@ -238,7 +234,6 @@ impl Goal for NavGoal {
             Target::RunAway(from, dist) => horizontal_distance(n, *from) >= *dist,
             Target::Surface => self.sky.as_ref().is_some_and(|sky| sky.open(n)),
             Target::Forward(_) => false,
-            Target::Composite(blocks) => blocks.iter().any(|b| *b == n || *b == n.up(1)),
         }
     }
 }
@@ -360,10 +355,6 @@ fn flight_goal(here: BlockPos, target: &Target, sky_top: Option<i32>) -> (BlockP
         Target::Surface => (BlockPos::new(here.x, sky_top.map_or(here.y, |t| t + 1), here.z), 0.5, None),
         // Made concrete before flying (see `resolve`); hold position if not.
         Target::Forward(_) => (here, 0.5, None),
-        Target::Composite(blocks) => {
-            let nearest = blocks.iter().min_by_key(|b| (**b - here).length_squared()).copied().unwrap_or(here);
-            (nearest, 0.5, None)
-        }
     }
 }
 
@@ -385,7 +376,7 @@ fn target_column(target: &Target) -> Option<(i32, i32)> {
         Target::Near(p, _) => Some((p.x.floor() as i32, p.z.floor() as i32)),
         Target::Block(b) | Target::Reach(b) | Target::Stand(b, _) => Some((b.x, b.z)),
         Target::XZ(x, z) => Some((*x, *z)),
-        Target::Y(_) | Target::Axis | Target::RunAway(..) | Target::Surface | Target::Forward(_) | Target::Composite(_) => None,
+        Target::Y(_) | Target::Axis | Target::RunAway(..) | Target::Surface | Target::Forward(_) => None,
     }
 }
 
@@ -427,7 +418,7 @@ fn target_point(target: &Target) -> Option<BlockPos> {
         Target::Near(p, _) => Some(BlockPos::from(*p)),
         Target::Block(b) | Target::Reach(b) | Target::Stand(b, _) => Some(*b),
         Target::XZ(x, z) => Some(BlockPos::new(*x, 0, *z)),
-        Target::Y(_) | Target::Axis | Target::RunAway(..) | Target::Surface | Target::Forward(_) | Target::Composite(_) => None,
+        Target::Y(_) | Target::Axis | Target::RunAway(..) | Target::Surface | Target::Forward(_) => None,
     }
 }
 
@@ -999,18 +990,6 @@ mod tests {
         assert_eq!(forward_column(Vec3::new(0.5, 64., 0.5), 0., 10), (0, 10));
         assert_eq!(forward_column(Vec3::new(0.5, 64., 0.5), 90., 10), (-10, 0));
         assert_eq!(forward_column(Vec3::new(0.5, 64., 0.5), 180., 4), (0, -4));
-    }
-
-    #[test]
-    fn nav_composite_goal() {
-        let blocks = vec![BlockPos::new(10, 12, 0), BlockPos::new(-3, 40, 2)];
-        let g = NavGoal::new(Target::Composite(blocks.clone()), None, vec![], BlockPos::default());
-        assert!(g.success(BlockPos::new(10, 12, 0)), "feet in one");
-        assert!(g.success(BlockPos::new(-3, 39, 2)), "head in the other");
-        assert!(!g.success(BlockPos::new(10, 14, 0)));
-        assert_eq!(g.heuristic(BlockPos::new(10, 12, 0)), 0.);
-        let (to, _, _) = flight_goal(BlockPos::new(0, 40, 0), &Target::Composite(blocks), None);
-        assert_eq!(to, BlockPos::new(-3, 40, 2));
     }
 
     #[test]

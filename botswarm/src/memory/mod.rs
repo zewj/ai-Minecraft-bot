@@ -166,6 +166,7 @@ impl WorldMemory {
         true
     }
 
+    #[cfg(test)]
     pub fn get(&self, pos: BlockPos) -> Option<BlockKind> {
         self.blocks.get(&chunk_of(pos))?.iter().find(|(p, _)| *p == pos).map(|(_, k)| *k)
     }
@@ -174,6 +175,7 @@ impl WorldMemory {
         self.scanned.contains(&key)
     }
 
+    #[cfg(test)]
     pub fn len(&self) -> usize {
         self.count
     }

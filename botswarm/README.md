@@ -174,10 +174,14 @@ Logs use `tracing`. They go to the console and to `log.file` (`botswarm.log`), f
 | `mine/` | Mining: finding blocks and veins (`mod.rs`), tunnel and staircase layouts (`pattern.rs`), branch, strip and stair jobs (`tunnel.rs`) |
 | `farm.rs`, `supply.rs` | Farming, supply chests and `deposit`/`withdraw` |
 | `jobs.rs` | Saved builds and resuming orders |
-| `inventory.rs`, `home.rs` | Inventory sorting and item names, the saved home |
+| `inventory.rs` | Inventory sorting and item names |
+| `pathing/` | Baritone-style moves: doors, ladders, falls and bucket landings, parkour place, settings and mob avoidance (`search.rs`), planning ahead |
+| `memory/` | Remembered blocks and chunks, exploring, `goto <block>` and `find` |
+| `elytra.rs`, `selection.rs` | Elytra flight; `sel` selections |
+| `settings.rs`, `waypoints.rs` | `set` at runtime with Baritone names; waypoints and home |
 | `combat.rs`, `survival.rs`, `guard.rs`, `cheats.rs` | Fighting and kiting, eating, potions, tools and armor repair, guarding, movement tricks |
 | `craft/` | Recipes (`recipes.rs`), crafting and tool replacement (`mod.rs`), smelting (`smelt.rs`) |
-| `schematic.rs`, `upload.rs`, `auth.rs` | Litematica files, chat uploads, authorization |
+| `schematic.rs`, `schematic/`, `upload.rs`, `auth.rs` | Litematica, Sponge and MCEdit schematics, chat uploads, authorization |
 
 ## Protocol
 
