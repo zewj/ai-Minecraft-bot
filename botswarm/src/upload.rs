@@ -61,6 +61,13 @@ pub fn valid_name(name: &str) -> bool {
         && !name.contains("..")
 }
 
+/// The file an upload is saved as: the name as sent if it ends in a schematic extension the
+/// bots read (`.schem`, `.schematic`, `.litematic`), else `<name>.litematic` (what the mod sends).
+fn file_name(name: &str) -> String {
+    let has_ext = crate::schematic::EXTENSIONS.iter().any(|e| name.strip_suffix(e).is_some_and(|n| n.ends_with('.') && n.len() > 1));
+    if has_ext { name.to_string() } else { format!("{name}.litematic") }
+}
+
 impl Uploads {
     /// `ub <id> <name> <size> <chunks> <crc32> <enc>`
     pub fn begin(&mut self, args: &[&str], dir: &Path) -> Answer {
@@ -90,7 +97,7 @@ impl Uploads {
             return Answer::Err("chunk count doesn't match size".into());
         }
         // Same file already here: nothing to send.
-        if fs::read(dir.join(format!("{name}.litematic"))).is_ok_and(|data| crc32(&data) == crc) {
+        if fs::read(dir.join(file_name(name))).is_ok_and(|data| crc32(&data) == crc) {
             return Answer::Ok;
         }
         self.active.insert(
@@ -134,7 +141,7 @@ impl Uploads {
         if crc32(&data) != up.crc {
             return Answer::Err("checksum mismatch; the file got damaged on the way, try again".into());
         }
-        if let Err(e) = fs::create_dir_all(dir).and_then(|_| fs::write(dir.join(format!("{}.litematic", up.name)), &data)) {
+        if let Err(e) = fs::create_dir_all(dir).and_then(|_| fs::write(dir.join(file_name(&up.name)), &data)) {
             return Answer::Err(format!("couldn't save: {e}"));
         }
         Answer::Ok

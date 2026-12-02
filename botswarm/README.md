@@ -21,8 +21,9 @@ Files next to the working directory:
 | `supply.txt` | Supply chests (`!supply add [name] x y z`) |
 | `jobs.txt` | Builds in progress, so they survive restarts (`!resume`) |
 | `jobs.scaffold` | Scaffolding the builders put up, so it comes down after a restart |
-| `home.txt` | The home set with `!sethome` |
-| `schematics/` | `.litematic` files. Upload them with the mod or copy them in. |
+| `waypoints.txt` | Waypoints (`!wp save`), including home and the last 5 deaths |
+| `memory/` | Where the bots have seen ores, chests and other useful blocks, per dimension |
+| `schematics/` | `.litematic`, `.schem` and `.schematic` files. Upload them with the mod or copy them in. |
 | `placement_rules.txt` | How each kind of block has to be placed to face the right way. The bots learn this while building. |
 
 ## Orders
@@ -32,6 +33,16 @@ Type `!command` in chat for every bot, or `/msg <bot> command` for one bot. With
 | Order | Does |
 |---|---|
 | `goto x y z`, `goto x z`, `goto y` | Go there whatever it takes: dig, pillar up, bridge across, or fly in creative |
+| `goto <block>` | Walk to the nearest block of a kind, seen now or remembered (`goto chest`, `goto crafting_table`, `goto diamonds`) |
+| `find <block>`, `memory` | Where the nearest known blocks of a kind are; what the bots remember |
+| `axis`, `surface` (`top`), `runaway [n]` (`invert`), `thisway <n>` | Nearest axis or diagonal; out of a cave to open sky; at least n blocks away (default 50); n blocks the way the bot faces |
+| `explore [x z]` | Explore unseen chunks outward from x z (default: here) until stopped |
+| `elytra x z [y]` | Fly there with an elytra and firework rockets (survival), then walk the rest |
+| `pause`, `unpause` | Stop moving but keep the order; carry on (`resume` also unpauses a paused bot) |
+| `wp save <name> [x y z] [tag]`, `wp goto <name>`, `wp list [tag]`, `wp delete <name>`, `wp clear <tag>` | Waypoints. Tags: home, death, bed, user. `wp goto death` goes to the last death. |
+| `tunnel [height width depth]` | Dig straight ahead the way the bot faces: 1x2 until stopped, or that size |
+| `sel pos1 [x y z]`, `sel pos2 [x y z]`, `sel fill\|walls\|shell\|sphere\|hsphere <block>`, `sel cylinder\|hcylinder <block> [x\|y\|z]`, `sel cleararea`, `sel replace <from...> <to>`, `sel copy`, `sel paste [x y z]`, `sel expand\|contract\|shift ...`, `sel list\|undo\|clear` | Baritone's selections. Each fill/replace/paste is a build that saves and resumes. `help sel` lists it all. |
+| `set [key] [value]`, `set toggle\|reset <key>`, `set modified`, `set save`, `set load` | Change any botswarm.toml setting while running (saved right away). Baritone names work: `set allowBreak false`, `set legitMine true`. |
 | `goto player <name>` | Go to where a player is now (the bot has to see them) |
 | `come [x y z]` | Walk to you, or to the coordinates. Only digs if it gets stuck. |
 | `sethome [x y z]` / `home` | Save a home (default: where the bot stands), and go back to it |
@@ -86,6 +97,17 @@ Every trip and job uses one navigator. Short searches go first (`pathing.min_tim
 The bots also keep out of each other's way. They choose places to stand away from other bots (`pathing.bot_spacing`), and never place a block into another bot or dig out the one it stands on.
 
 When a target is in an unloaded chunk, the bot goes as far as it can and waits for the chunks instead of counting itself stuck. Every five minutes the log gets a navigation summary: trips, how they ended, average search times and server movement corrections.
+
+## Pathfinding (ported from Baritone)
+
+- **Moves:** wooden doors and fence gates are opened and walked through, ladders and vines are climbed both ways, gaps up to 3 blocks are jumped (`pathing.allow_parkour`), optionally placing a landing block mid-jump (`allow_parkour_place`), diagonal steps up and down when allowed. With `pathing.no_fall_damage` off, long drops are landed in a water bucket that's picked back up.
+- **Safety:** paths never break blocks on `pathing.avoid_breaking` (chests, furnaces, beds, doors, signs, hoppers, spawners and more) or walk into `pathing.avoid` blocks. They keep away from hostile mobs and spawners (`avoid_mobs`).
+- **Steadier routes:** re-planning favours the previous path, and the next stretch is planned before the current one runs out.
+- **Settings:** every Baritone pathing setting has a `[pathing]` key (`allow_break`, `allow_sprint`, `jump_penalty`, `block_break_additional_penalty`, `max_fall_height_bucket` and so on).
+- **Elytra:** in survival, with an elytra and firework rockets, trips longer than `elytra.min_distance` (200 blocks) are flown, cruising above the terrain and landing on a flat spot near the target. It lands early when the elytra is nearly broken or rockets run low. Settings are in `[elytra]`.
+- **Memory:** the bots remember where they saw ores, chests, beds, portals and other useful blocks (`[memory]`), so `mine` heads for remembered blocks and, when it knows of none, explores outward chunk by chunk like Baritone. `mining.legit_mine` only mines exposed ores; `mining.min_y`/`max_y` limit the height.
+- **Farming:** also melons, pumpkins, sugar cane, bamboo, cactus and cocoa; empty farmland gets planted and bone meal is used.
+- **Builder settings** (Baritone's names, in `[build]`): `build_in_layers`, `layer_order`, `layer_height`, `build_ignore_blocks`, `build_ignore_existing`, `build_substitutes`, `ok_if_air`, `build_ignore_direction`, `map_art_mode`, `build_repeat`, `build_repeat_count`.
 
 ## How the builder works
 

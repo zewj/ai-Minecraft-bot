@@ -17,8 +17,12 @@
 //! the edge of what has loaded and waits there (up to 30 seconds) for more. A failed flight
 //! comes down to the ground under the bot before walking. Trip, planning and correction
 //! counters are summed up by [`metrics_line`] and logged every five minutes.
+//!
+//! Far survival trips glide with an elytra first when the bot has one (elytra.rs). While the
+//! bot is paused ([`pause`]) a trip stands still and its clock and stuck timer stop.
 
 use std::{
+    collections::HashMap,
     f64::consts::TAU,
     sync::{
         Mutex, PoisonError,
@@ -31,10 +35,12 @@ use azalea::{
     BlockPos, Vec3, WalkDirection,
     core::position::ChunkPos,
     ecs::prelude::*,
-    entity::metadata::Player,
+    entity::{LookDirection, metadata::Player},
     pathfinder::{
         PathfinderOpts,
+        costs::COST_HEURISTIC,
         goals::{BlockPosGoal, Goal, RadiusGoal, ReachBlockPosGoal, XZGoal, YGoal},
+        world::is_block_state_passable,
     },
     player::GameProfileComponent,
     prelude::*,
@@ -47,7 +53,7 @@ use crate::{
 };
 
 /// Where to go.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum Target {
     /// Within `radius` of a point.
     Near(Vec3, f32),
@@ -61,6 +67,18 @@ pub enum Target {
     Reach(BlockPos),
     /// Within `reach` of this block (to place it), not in its space, and out of other bots' way.
     Stand(BlockPos, f64),
+    /// On the nearest axis (x = 0 or z = 0) or diagonal (|x| = |z|) at the height the bot is at
+    /// (Baritone's GoalAxis, `#axis`, at the current height rather than `axisHeight`).
+    Axis,
+    /// At least this far (horizontally) from a point (Baritone's GoalRunAway, `#invert`).
+    RunAway(Vec3, f64),
+    /// Under open sky (Baritone's `#surface`): out of a cave or mine.
+    Surface,
+    /// This many blocks the way the bot faces when the trip starts (Baritone's `#thisway`).
+    Forward(i32),
+    /// Feet or head in any of these blocks (Baritone's GoalComposite of GoalTwoBlocks): with
+    /// digging allowed the path mines its way into the nearest one.
+    Composite(Vec<BlockPos>),
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -107,15 +125,19 @@ struct NavGoal {
     /// Other bots' feet, kept clear when choosing a spot to stand.
     others: Vec<Vec3>,
     spacing: f64,
+    /// The height an axis goal is at.
+    axis_y: i32,
+    sky: Option<Sky>,
 }
 
 impl NavGoal {
-    fn new(target: Target, chunks: Option<ChunkStorage>, others: Vec<Vec3>) -> Self {
-        let reach = match (target, chunks) {
-            (Target::Reach(pos), Some(chunks)) => Some(ReachBlockPosGoal::new(pos, chunks)),
-            _ => None,
+    fn new(target: Target, chunks: Option<ChunkStorage>, others: Vec<Vec3>, here: BlockPos) -> Self {
+        let (reach, sky) = match (&target, chunks) {
+            (Target::Reach(pos), Some(chunks)) => (Some(ReachBlockPosGoal::new(*pos, chunks)), None),
+            (Target::Surface, Some(chunks)) => (None, Some(Sky::new(chunks))),
+            _ => (None, None),
         };
-        NavGoal { target, reach, others, spacing: config::get().pathing.bot_spacing }
+        NavGoal { target, reach, others, spacing: config::get().pathing.bot_spacing, axis_y: here.y, sky }
     }
 
     fn crowded(&self, n: BlockPos) -> bool {
@@ -124,28 +146,99 @@ impl NavGoal {
     }
 }
 
+/// Which columns are open to the sky, worked out once per column a search looks at.
+struct Sky {
+    chunks: ChunkStorage,
+    tops: Mutex<HashMap<(i32, i32), i32>>,
+}
+
+impl std::fmt::Debug for Sky {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Sky").finish_non_exhaustive()
+    }
+}
+
+impl Sky {
+    fn new(chunks: ChunkStorage) -> Self {
+        Sky { chunks, tops: Mutex::new(HashMap::new()) }
+    }
+
+    /// The highest block in the column a player can't pass through (water counts), or
+    /// i32::MAX for a column that hasn't loaded.
+    fn top(&self, x: i32, z: i32) -> i32 {
+        let mut tops = self.tops.lock().unwrap_or_else(PoisonError::into_inner);
+        *tops.entry((x, z)).or_insert_with(|| {
+            if self.chunks.get(&ChunkPos::new(x >> 4, z >> 4)).is_none() {
+                return i32::MAX;
+            }
+            let min_y = self.chunks.min_y();
+            let max_y = min_y + self.chunks.height() as i32 - 1;
+            (min_y..=max_y)
+                .rev()
+                .find(|&y| self.chunks.get_block_state(BlockPos::new(x, y, z)).is_some_and(|s| !is_block_state_passable(s)))
+                .unwrap_or(min_y - 1)
+        })
+    }
+
+    /// Whether feet at `n` are under open sky.
+    fn open(&self, n: BlockPos) -> bool {
+        let top = self.top(n.x, n.z);
+        top != i32::MAX && n.y > top
+    }
+}
+
+/// Baritone's GoalAxis heuristic: distance to the nearest axis or diagonal, plus height.
+fn axis_heuristic(n: BlockPos, y: i32) -> f32 {
+    let (x, z) = (n.x.abs(), n.z.abs());
+    let diff = x.max(z) - x.min(z);
+    let flat = (x.min(z) as f32).min(diff as f32 * std::f32::consts::FRAC_1_SQRT_2);
+    flat * COST_HEURISTIC + YGoal { y }.heuristic(n)
+}
+
+fn on_axis(n: BlockPos) -> bool {
+    n.x == 0 || n.z == 0 || n.x.abs() == n.z.abs()
+}
+
+fn horizontal_distance(n: BlockPos, from: Vec3) -> f64 {
+    let feet = n.center_bottom();
+    ((feet.x - from.x).powi(2) + (feet.z - from.z).powi(2)).sqrt()
+}
+
 impl Goal for NavGoal {
     fn heuristic(&self, n: BlockPos) -> f32 {
-        match self.target {
-            Target::Near(p, r) => RadiusGoal::new(p, r).heuristic(n),
-            Target::Block(b) => BlockPosGoal(b).heuristic(n),
-            Target::XZ(x, z) => XZGoal { x, z }.heuristic(n),
-            Target::Y(y) => YGoal { y }.heuristic(n),
-            Target::Reach(b) => BlockPosGoal(b).heuristic(n),
+        match &self.target {
+            Target::Near(p, r) => RadiusGoal::new(*p, *r).heuristic(n),
+            Target::Block(b) | Target::Reach(b) => BlockPosGoal(*b).heuristic(n),
+            Target::XZ(x, z) => XZGoal { x: *x, z: *z }.heuristic(n),
+            Target::Y(y) => YGoal { y: *y }.heuristic(n),
             Target::Stand(b, reach) => ((eye(n).distance_to(b.center()) - reach).max(0.)) as f32,
+            Target::Axis => axis_heuristic(n, self.axis_y),
+            Target::RunAway(from, dist) => ((dist - horizontal_distance(n, *from)).max(0.)) as f32 * COST_HEURISTIC,
+            Target::Surface => self.sky.as_ref().map_or(0., |sky| {
+                let top = sky.top(n.x, n.z);
+                if top == i32::MAX || n.y > top { 0. } else { YGoal { y: top + 1 }.heuristic(n) }
+            }),
+            // Made into a column before the trip starts (see `resolve`).
+            Target::Forward(_) => 0.,
+            Target::Composite(blocks) => blocks.iter().map(|b| BlockPosGoal(*b).heuristic(n)).fold(f32::INFINITY, f32::min),
         }
     }
 
     fn success(&self, n: BlockPos) -> bool {
-        match self.target {
-            Target::Near(p, r) => RadiusGoal::new(p, r).success(n),
-            Target::Block(b) => n == b,
-            Target::XZ(x, z) => n.x == x && n.z == z,
-            Target::Y(y) => n.y == y,
-            Target::Reach(b) => self.reach.as_ref().map_or_else(|| BlockPosGoal(b).success(n), |g| g.success(n)),
+        match &self.target {
+            Target::Near(p, r) => RadiusGoal::new(*p, *r).success(n),
+            Target::Block(b) => n == *b,
+            Target::XZ(x, z) => n.x == *x && n.z == *z,
+            Target::Y(y) => n.y == *y,
+            Target::Reach(b) => self.reach.as_ref().map_or_else(|| BlockPosGoal(*b).success(n), |g| g.success(n)),
             Target::Stand(b, reach) => {
-                n != b && n.up(1) != b && eye(n).distance_to(b.center()) <= reach && !self.crowded(n)
+                n != *b && n.up(1) != *b && eye(n).distance_to(b.center()) <= *reach && !self.crowded(n)
             }
+            Target::Axis => n.y == self.axis_y && on_axis(n),
+            Target::RunAway(from, dist) => horizontal_distance(n, *from) >= *dist,
+            Target::Surface => self.sky.as_ref().is_some_and(|sky| sky.open(n)),
+            Target::Forward(_) => false,
+            Target::Composite(blocks) => blocks.iter().any(|b| *b == n || *b == n.up(1)),
         }
     }
 }
@@ -155,15 +248,37 @@ fn eye(n: BlockPos) -> Vec3 {
 }
 
 /// The goal with fresh world data and other bots' positions.
-fn goal_for(bot: &Client, target: Target) -> NavGoal {
-    // Copying the chunk map isn't free, and only "reach" goals raycast through it.
-    let chunks = matches!(target, Target::Reach(_)).then(|| bot.world().ok().map(|w| w.read().chunks.clone())).flatten();
+fn goal_for(bot: &Client, target: &Target) -> NavGoal {
+    // Copying the chunk map isn't free, and only "reach" and "surface" goals look into it.
+    let chunks = matches!(target, Target::Reach(_) | Target::Surface).then(|| bot.world().ok().map(|w| w.read().chunks.clone())).flatten();
     let others = bot.resource::<SwarmState>().others(&bot.username());
-    NavGoal::new(target, chunks, others)
+    let here = bot.position().map(BlockPos::from).unwrap_or_default();
+    NavGoal::new(target.clone(), chunks, others, here)
 }
 
-pub fn arrived(bot: &Client, target: Target) -> bool {
+pub fn arrived(bot: &Client, target: &Target) -> bool {
     bot.position().is_ok_and(|p| goal_for(bot, target).success(p.into()))
+}
+
+/// Targets that depend on how the bot stands when the trip starts, made concrete: `Forward`
+/// becomes the column that far ahead.
+fn resolve(bot: &Client, target: Target) -> Target {
+    match target {
+        Target::Forward(blocks) => {
+            let (Ok(pos), Ok(look)) = (bot.position(), bot.component::<LookDirection>().map(|l| *l)) else { return target };
+            let (x, z) = forward_column(pos, look.y_rot(), blocks);
+            Target::XZ(x, z)
+        }
+        other => other,
+    }
+}
+
+/// Baritone's GoalXZ.fromDirection: `blocks` ahead of `pos` facing `yaw` (degrees).
+fn forward_column(pos: Vec3, yaw: f32, blocks: i32) -> (i32, i32) {
+    let theta = (yaw as f64).to_radians();
+    let x = pos.x - theta.sin() * blocks as f64;
+    let z = pos.z + theta.cos() * blocks as f64;
+    (x.floor() as i32, z.floor() as i32)
 }
 
 fn opts_for(dig: bool, stage: u8) -> PathfinderOpts {
@@ -176,53 +291,106 @@ fn opts_for(dig: bool, stage: u8) -> PathfinderOpts {
     PathfinderOpts::new()
         // We handle "no path" ourselves; Azalea retrying in a loop just burns CPU.
         .retry_on_no_path(false)
-        .allow_mining(dig)
+        .allow_mining(dig && p.allow_break)
         .successors_fn(pathing::bot_moves)
         .min_timeout(Duration::from_millis(min))
         .max_timeout(Duration::from_millis(max))
 }
 
+/// The target of the bot's last search, to tell re-planning (which favours the old path)
+/// from a new trip.
+#[derive(Component)]
+struct LastTarget(Target);
+
+/// Record `target` as the bot's current one; returns whether it already was.
+fn same_target_as_before(bot: &Client, target: &Target) -> bool {
+    let mut ecs = bot.ecs.write();
+    let Ok(mut entity) = ecs.get_entity_mut(bot.entity) else { return false };
+    let same = entity.get::<LastTarget>().is_some_and(|t| t.0 == *target);
+    if !same {
+        entity.insert(LastTarget(target.clone()));
+    }
+    same
+}
+
 /// Start (or restart) the walking search. Returns when, to time it.
-fn start(bot: &Client, target: Target, dig: bool, stage: u8) -> Instant {
+fn start(bot: &Client, target: &Target, dig: bool, stage: u8) -> Instant {
     // Placement leaves the bot crouched; walking crouched is slow.
     let _ = bot.set_crouching(false);
     pathing::allow_building(bot, dig && config::get().pathing.allow_building);
+    let favor_previous = same_target_as_before(bot, target);
+    // Mobs can't hurt a creative bot, and a flying one is above them.
+    let avoid_mobs = !gamemode::creative(bot) && !fly::is_flying(bot);
+    pathing::prepare_search(bot, favor_previous, avoid_mobs);
     bot.start_goto_with_opts(goal_for(bot, target), opts_for(dig, stage));
     Instant::now()
 }
 
 /// Where to fly for a target, how close counts, and a cell to keep out of.
-fn fly_point(bot: &Client, target: Target) -> Option<(BlockPos, f64, Option<BlockPos>)> {
-    Some(flight_goal(BlockPos::from(bot.position().ok()?), target))
+fn fly_point(bot: &Client, target: &Target) -> Option<(BlockPos, f64, Option<BlockPos>)> {
+    let here = BlockPos::from(bot.position().ok()?);
+    let sky_top = match target {
+        Target::Surface => Some(Sky::new(bot.world().ok()?.read().chunks.clone()).top(here.x, here.z)).filter(|&t| t != i32::MAX),
+        _ => None,
+    };
+    Some(flight_goal(here, target, sky_top))
 }
 
-/// [`fly_point`] for a bot at `here`.
-fn flight_goal(here: BlockPos, target: Target) -> (BlockPos, f64, Option<BlockPos>) {
+/// [`fly_point`] for a bot at `here`, with the top of its column for a surface target.
+fn flight_goal(here: BlockPos, target: &Target, sky_top: Option<i32>) -> (BlockPos, f64, Option<BlockPos>) {
     match target {
-        Target::Near(p, r) => (BlockPos::from(p), r as f64, None),
-        Target::Block(b) => (b, 0.5, None),
-        Target::XZ(x, z) => (BlockPos::new(x, here.y, z), 0.9, None),
-        Target::Y(y) => (BlockPos::new(here.x, y, here.z), 0.5, None),
+        Target::Near(p, r) => (BlockPos::from(*p), *r as f64, None),
+        Target::Block(b) => (*b, 0.5, None),
+        Target::XZ(x, z) => (BlockPos::new(*x, here.y, *z), 0.9, None),
+        Target::Y(y) => (BlockPos::new(here.x, *y, here.z), 0.5, None),
         // Hover two blocks above (or next to) it: in reach, never inside it.
         Target::Reach(b) => (b.up(2), 1.5, None),
         // Hover just above (or beside) the spot, never in it: low enough that most of a layer
         // around it is in reach too.
-        Target::Stand(b, reach) => (b.up(1), (reach - 2.5).clamp(0.5, 1.5), Some(b)),
+        Target::Stand(b, reach) => (b.up(1), (reach - 2.5).clamp(0.5, 1.5), Some(*b)),
+        Target::Axis => (nearest_axis_point(here), 0.5, None),
+        Target::RunAway(from, dist) => {
+            let away = Vec3::new(here.x as f64 + 0.5 - from.x, 0., here.z as f64 + 0.5 - from.z);
+            let len = away.horizontal_distance_squared().sqrt();
+            let dir = if len < 0.01 { Vec3::new(1., 0., 0.) } else { away * (1. / len) };
+            let spot = Vec3::new(from.x + dir.x * (dist + 1.), here.y as f64, from.z + dir.z * (dist + 1.));
+            (BlockPos::from(spot), 1., None)
+        }
+        // Straight up out of the column's roof (flight picks its own way round it).
+        Target::Surface => (BlockPos::new(here.x, sky_top.map_or(here.y, |t| t + 1), here.z), 0.5, None),
+        // Made concrete before flying (see `resolve`); hold position if not.
+        Target::Forward(_) => (here, 0.5, None),
+        Target::Composite(blocks) => {
+            let nearest = blocks.iter().min_by_key(|b| (**b - here).length_squared()).copied().unwrap_or(here);
+            (nearest, 0.5, None)
+        }
     }
 }
 
-/// The column a target is in (none for a height).
-fn target_column(target: Target) -> Option<(i32, i32)> {
+/// The nearest block at this height on an axis or a diagonal.
+fn nearest_axis_point(here: BlockPos) -> BlockPos {
+    let (x, z) = (here.x, here.z);
+    let diagonal = (x + z).div_euclid(2);
+    let anti = (x - z).div_euclid(2);
+    [(0, z), (x, 0), (diagonal, diagonal), (anti, -anti)]
+        .into_iter()
+        .map(|(ax, az)| BlockPos::new(ax, here.y, az))
+        .min_by_key(|p| (p.x - x).pow(2) + (p.z - z).pow(2))
+        .unwrap_or(here)
+}
+
+/// The column a target is in (none for a height, or a target that isn't one place).
+fn target_column(target: &Target) -> Option<(i32, i32)> {
     match target {
         Target::Near(p, _) => Some((p.x.floor() as i32, p.z.floor() as i32)),
         Target::Block(b) | Target::Reach(b) | Target::Stand(b, _) => Some((b.x, b.z)),
-        Target::XZ(x, z) => Some((x, z)),
-        Target::Y(_) => None,
+        Target::XZ(x, z) => Some((*x, *z)),
+        Target::Y(_) | Target::Axis | Target::RunAway(..) | Target::Surface | Target::Forward(_) | Target::Composite(_) => None,
     }
 }
 
 /// Whether the chunk holding the target has arrived from the server.
-fn target_loaded(bot: &Client, target: Target) -> bool {
+fn target_loaded(bot: &Client, target: &Target) -> bool {
     target_column(target).is_none_or(|(x, z)| bot.world().is_ok_and(|w| w.read().chunks.get(&ChunkPos::new(x >> 4, z >> 4)).is_some()))
 }
 
@@ -232,7 +400,9 @@ const CHUNK_WAIT: Duration = Duration::from_secs(30);
 /// Go to `target`. Returns how it went; the bot is left where it got to.
 pub async fn go(bot: &Client, state: &State, target: Target, opts: Opts, keep_going: &impl Fn() -> bool) -> Outcome {
     let started = Instant::now();
-    let outcome = go_inner(bot, state, target, opts, keep_going).await;
+    wait_while_paused(bot, state, keep_going).await;
+    let target = resolve(bot, target);
+    let outcome = go_inner(bot, state, &target, opts, keep_going).await;
     *state.nav_ended.lock() = Some(Instant::now());
     match outcome {
         Outcome::Arrived => {
@@ -251,8 +421,18 @@ pub async fn go(bot: &Client, state: &State, target: Target, opts: Opts, keep_go
     outcome
 }
 
-async fn go_inner(bot: &Client, state: &State, target: Target, opts: Opts, keep_going: &impl Fn() -> bool) -> Outcome {
-    let deadline = Instant::now() + opts.timeout;
+/// The one block a target is, for travel modes that need a point (elytra).
+fn target_point(target: &Target) -> Option<BlockPos> {
+    match target {
+        Target::Near(p, _) => Some(BlockPos::from(*p)),
+        Target::Block(b) | Target::Reach(b) | Target::Stand(b, _) => Some(*b),
+        Target::XZ(x, z) => Some(BlockPos::new(*x, 0, *z)),
+        Target::Y(_) | Target::Axis | Target::RunAway(..) | Target::Surface | Target::Forward(_) | Target::Composite(_) => None,
+    }
+}
+
+async fn go_inner(bot: &Client, state: &State, target: &Target, opts: Opts, keep_going: &impl Fn() -> bool) -> Outcome {
+    let mut deadline = Instant::now() + opts.timeout;
     if arrived(bot, target) {
         return Outcome::Arrived;
     }
@@ -280,6 +460,21 @@ async fn go_inner(bot: &Client, state: &State, target: Target, opts: Opts, keep_
     }
     if fly::is_flying(bot) {
         fly::land_safely(bot, keep_going).await;
+    }
+    // Far trips in survival: glide with an elytra if the bot has one, then walk the rest.
+    if let Some(mut point) = target_point(target) {
+        if matches!(target, Target::XZ(..)) {
+            point.y = bot.position().map_or(point.y, |p| p.y as i32);
+        }
+        if crate::elytra::worth_it(bot, point) && crate::elytra::elytra_to(bot, state, point, keep_going).await {
+            tracing::debug!(bot = %bot.username(), ?target, "landed from an elytra flight; walking the rest");
+        }
+        if !keep_going() {
+            return Outcome::Interrupted;
+        }
+        if arrived(bot, target) {
+            return Outcome::Arrived;
+        }
     }
     if state.nav() == NavStatus::Flying {
         state.set_nav(NavStatus::Ok);
@@ -311,6 +506,20 @@ async fn go_inner(bot: &Client, state: &State, target: Target, opts: Opts, keep_
         }
         if !keep_going() {
             return Outcome::Interrupted;
+        }
+        if state.paused.load(SeqCst) {
+            // Paused: stand still, and don't count the pause against the trip's time or as
+            // being stuck.
+            clear_path(bot);
+            let paused_for = wait_while_paused(bot, state, keep_going).await;
+            deadline += paused_for;
+            *state.last_moved.lock() = bot.position().ok().map(|p| (p, Instant::now()));
+            if !keep_going() {
+                return Outcome::Interrupted;
+            }
+            planning = Some(start(bot, target, dig, state.stuck_stage.load(SeqCst)));
+            last_start = Instant::now();
+            continue;
         }
         let Ok(pos) = bot.position() else { return Outcome::Interrupted };
         if arrived(bot, target) {
@@ -545,6 +754,8 @@ pub async fn trip(bot: Client, state: State, job: u64, target: Target, opts: Opt
             r.send(&state, msg);
         }
     };
+    // Fixed once: re-planned slices of a `thisway` trip keep its first direction.
+    let target = resolve(&bot, target);
     loop {
         if state.job.load(SeqCst) != job {
             return;
@@ -555,7 +766,7 @@ pub async fn trip(bot: Client, state: State, job: u64, target: Target, opts: Opt
         }
         // Long trips get re-planned in slices; only "stuck" ends them.
         let slice = Opts { timeout: Duration::from_secs(120), ..opts };
-        match go(&bot, &state, target, slice, &keep_going).await {
+        match go(&bot, &state, target.clone(), slice, &keep_going).await {
             Outcome::Arrived => {
                 if let Ok(p) = bot.position() {
                     tell(&format!("Arrived at {:.0} {:.0} {:.0}.", p.x, p.y, p.z));
@@ -640,10 +851,34 @@ pub fn stop(bot: &Client, state: &State) -> u64 {
     *state.rate.lock() = None;
     state.stuck_stage.store(0, SeqCst);
     *state.last_moved.lock() = None;
+    state.paused.store(false, SeqCst);
     state.set_nav(NavStatus::Ok);
     clear_path(bot);
     let _ = bot.set_crouching(false);
     state.job.fetch_add(1, SeqCst) + 1
+}
+
+/// `pause` (Baritone's #pause): stop moving but keep the order. Trips stand still where they
+/// are until [`unpause`]; jobs wait at their next step too (see [`wait_while_paused`]).
+pub fn pause(bot: &Client, state: &State) {
+    state.paused.store(true, SeqCst);
+    clear_path(bot);
+    bot.walk(WalkDirection::None);
+}
+
+/// `unpause`/`resume` (Baritone's #resume): carry on with the order.
+pub fn unpause(state: &State) {
+    state.paused.store(false, SeqCst);
+}
+
+/// Wait while the bot is paused (or until the job is replaced). Returns how long it waited.
+/// Job loops call this between steps so `pause` also holds work that isn't walking.
+pub async fn wait_while_paused(bot: &Client, state: &State, keep_going: &impl Fn() -> bool) -> Duration {
+    let started = Instant::now();
+    while state.paused.load(SeqCst) && keep_going() {
+        bot.wait_ticks(5).await;
+    }
+    started.elapsed()
 }
 
 /// Azalea's stop leaves the pathfinder stuck if a path is still being calculated,
@@ -662,7 +897,7 @@ mod tests {
     #[test]
     fn stand_goal_keeps_out_of_the_block_and_away_from_other_bots() {
         let target = BlockPos::new(0, 64, 0);
-        let g = NavGoal::new(Target::Stand(target, 4.), None, vec![Vec3::new(2.5, 64., 0.5)]);
+        let g = NavGoal::new(Target::Stand(target, 4.), None, vec![Vec3::new(2.5, 64., 0.5)], BlockPos::default());
         assert!(!g.success(BlockPos::new(0, 64, 0)), "inside the block");
         assert!(!g.success(BlockPos::new(0, 63, 0)), "head in the block");
         assert!(!g.success(BlockPos::new(2, 64, 0)), "another bot stands there");
@@ -672,10 +907,10 @@ mod tests {
 
     #[test]
     fn column_and_height_goals() {
-        let g = NavGoal::new(Target::XZ(5, -3), None, vec![]);
+        let g = NavGoal::new(Target::XZ(5, -3), None, vec![], BlockPos::default());
         assert!(g.success(BlockPos::new(5, 100, -3)));
         assert!(!g.success(BlockPos::new(5, 100, -2)));
-        let y = NavGoal::new(Target::Y(12), None, vec![]);
+        let y = NavGoal::new(Target::Y(12), None, vec![], BlockPos::default());
         assert!(y.success(BlockPos::new(-40, 12, 9)));
         assert!(y.heuristic(BlockPos::new(0, 20, 0)) > 0.);
     }
@@ -686,8 +921,8 @@ mod tests {
         // the Stand goal, or a finished flight would be followed by walking.
         let b = BlockPos::new(0, 64, 0);
         let target = Target::Stand(b, 4.);
-        let g = NavGoal::new(target, None, vec![]);
-        let (to, within, keep_out) = flight_goal(BlockPos::new(30, 90, 30), target);
+        let g = NavGoal::new(target.clone(), None, vec![], BlockPos::default());
+        let (to, within, keep_out) = flight_goal(BlockPos::new(30, 90, 30), &target, None);
         for x in -2..=2 {
             for y in -2..=2 {
                 for z in -2..=2 {
@@ -702,10 +937,80 @@ mod tests {
 
     #[test]
     fn nav_target_columns() {
-        assert_eq!(target_column(Target::Near(Vec3::new(-0.5, 70., 33.9), 2.)), Some((-1, 33)));
-        assert_eq!(target_column(Target::Stand(BlockPos::new(4, 60, -9), 4.)), Some((4, -9)));
-        assert_eq!(target_column(Target::XZ(100, -200)), Some((100, -200)));
-        assert_eq!(target_column(Target::Y(12)), None);
+        assert_eq!(target_column(&Target::Near(Vec3::new(-0.5, 70., 33.9), 2.)), Some((-1, 33)));
+        assert_eq!(target_column(&Target::Stand(BlockPos::new(4, 60, -9), 4.)), Some((4, -9)));
+        assert_eq!(target_column(&Target::XZ(100, -200)), Some((100, -200)));
+        assert_eq!(target_column(&Target::Y(12)), None);
+        assert_eq!(target_column(&Target::Surface), None);
+    }
+
+    #[test]
+    fn nav_axis_goal() {
+        let g = NavGoal::new(Target::Axis, None, vec![], BlockPos::new(37, 70, -12));
+        assert!(g.success(BlockPos::new(0, 70, 500)), "on the z axis");
+        assert!(g.success(BlockPos::new(-300, 70, 0)), "on the x axis");
+        assert!(g.success(BlockPos::new(40, 70, -40)), "on a diagonal");
+        assert!(!g.success(BlockPos::new(40, 71, -40)), "wrong height");
+        assert!(!g.success(BlockPos::new(37, 70, -12)));
+        assert_eq!(g.heuristic(BlockPos::new(5, 70, 5)), 0.);
+        assert!(g.heuristic(BlockPos::new(37, 70, -12)) > g.heuristic(BlockPos::new(37, 70, -2)));
+        // Flying goes to the nearest of them: here the z = 0 axis, 12 blocks away.
+        assert_eq!(nearest_axis_point(BlockPos::new(37, 70, -12)), BlockPos::new(37, 70, 0));
+        assert!(on_axis(nearest_axis_point(BlockPos::new(20, 64, 23))));
+    }
+
+    #[test]
+    fn nav_run_away_goal() {
+        let from = Vec3::new(0.5, 64., 0.5);
+        let g = NavGoal::new(Target::RunAway(from, 10.), None, vec![], BlockPos::default());
+        assert!(!g.success(BlockPos::new(5, 64, 5)));
+        assert!(g.success(BlockPos::new(10, 64, 0)));
+        assert!(g.success(BlockPos::new(-8, 90, -8)), "any height, 11.3 away");
+        assert!(g.heuristic(BlockPos::new(1, 64, 0)) > g.heuristic(BlockPos::new(6, 64, 0)));
+        assert_eq!(g.heuristic(BlockPos::new(20, 64, 0)), 0.);
+        let (to, _, _) = flight_goal(BlockPos::new(3, 64, 0), &Target::RunAway(from, 10.), None);
+        assert!(g.success(to), "{to:?}");
+    }
+
+    #[test]
+    fn nav_surface_goal() {
+        use azalea::world::{Chunk, PartialChunkStorage};
+        // A stone roof at y = 70 over x 0..=3, open sky beside it.
+        let mut partial = PartialChunkStorage::default();
+        let mut chunks = ChunkStorage::default();
+        partial.set(&ChunkPos::new(0, 0), Some(Chunk::default()), &mut chunks);
+        for x in 0..=3 {
+            chunks.set_block_state(BlockPos::new(x, 70, 0), azalea::registry::builtin::BlockKind::Stone.into());
+        }
+        let g = NavGoal::new(Target::Surface, Some(chunks), vec![], BlockPos::new(1, 64, 0));
+        assert!(!g.success(BlockPos::new(1, 64, 0)), "under the roof");
+        assert!(g.success(BlockPos::new(1, 71, 0)), "on the roof");
+        assert!(g.success(BlockPos::new(5, 64, 0)), "beside it");
+        assert!(!g.success(BlockPos::new(40, 64, 0)), "unloaded chunk");
+        assert!(g.heuristic(BlockPos::new(1, 64, 0)) > 0.);
+        assert_eq!(g.heuristic(BlockPos::new(5, 64, 0)), 0.);
+        let (to, _, _) = flight_goal(BlockPos::new(1, 64, 0), &Target::Surface, Some(70));
+        assert_eq!(to, BlockPos::new(1, 71, 0));
+    }
+
+    #[test]
+    fn nav_forward_goal() {
+        // Yaw 0 faces south (+z), 90 west (-x), as in Minecraft.
+        assert_eq!(forward_column(Vec3::new(0.5, 64., 0.5), 0., 10), (0, 10));
+        assert_eq!(forward_column(Vec3::new(0.5, 64., 0.5), 90., 10), (-10, 0));
+        assert_eq!(forward_column(Vec3::new(0.5, 64., 0.5), 180., 4), (0, -4));
+    }
+
+    #[test]
+    fn nav_composite_goal() {
+        let blocks = vec![BlockPos::new(10, 12, 0), BlockPos::new(-3, 40, 2)];
+        let g = NavGoal::new(Target::Composite(blocks.clone()), None, vec![], BlockPos::default());
+        assert!(g.success(BlockPos::new(10, 12, 0)), "feet in one");
+        assert!(g.success(BlockPos::new(-3, 39, 2)), "head in the other");
+        assert!(!g.success(BlockPos::new(10, 14, 0)));
+        assert_eq!(g.heuristic(BlockPos::new(10, 12, 0)), 0.);
+        let (to, _, _) = flight_goal(BlockPos::new(0, 40, 0), &Target::Composite(blocks), None);
+        assert_eq!(to, BlockPos::new(-3, 40, 2));
     }
 
     #[test]

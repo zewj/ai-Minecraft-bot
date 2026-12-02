@@ -1,9 +1,10 @@
 //! Deciding whether a block in the world is "right": only the properties that placement
-//! decides are compared.
+//! decides are compared (and with `build_ignore_direction`, not even the orientation).
 
 use azalea::block::BlockState;
 
 use super::rules::block_id;
+use crate::config;
 
 /// Properties whose value comes from how the block is placed. Everything else follows from
 /// the surroundings or from use, so it's not compared: connections (fences, walls, panes,
@@ -16,10 +17,30 @@ const TOGGLE_PROPS: [&str; 5] = ["open", "delay", "mode", "powered", "inverted"]
 
 /// Whether `current` is close enough to `target` that the builder leaves it alone.
 pub fn matches(current: BlockState, target: BlockState) -> bool {
+    matches_as(current, target, ignore_direction())
+}
+
+/// [`matches`], with orientation compared or not.
+fn matches_as(current: BlockState, target: BlockState, ignore_direction: bool) -> bool {
     if current.as_block_kind() != target.as_block_kind() {
         return false;
     }
-    PLACED_PROPS.iter().chain(TOGGLE_PROPS.iter()).all(|p| !relevant(target, p) || current.get_property(p) == target.get_property(p))
+    PLACED_PROPS.iter().chain(TOGGLE_PROPS.iter()).all(|p| !relevant(target, p, ignore_direction) || current.get_property(p) == target.get_property(p))
+}
+
+fn ignore_direction() -> bool {
+    config::get().build.build_ignore_direction
+}
+
+/// Which way a block points, as Baritone's buildIgnoreDirection sees it: facing, axis,
+/// rotation, a stair's or trapdoor's half, and whether a trapdoor is open.
+fn orientation(target: BlockState, prop: &str) -> bool {
+    match prop {
+        "facing" | "axis" | "rotation" => true,
+        "half" => target.get_property("half").is_some_and(|h| h == "top" || h == "bottom"),
+        "open" => block_id(target).ends_with("_trapdoor"),
+        _ => false,
+    }
 }
 
 /// The half of a two-block structure that comes with the other one: a door's or tall plant's
@@ -28,8 +49,8 @@ pub fn second_half(target: BlockState) -> bool {
     target.get_property("half") == Some("upper") || target.get_property("part") == Some("head")
 }
 
-fn relevant(target: BlockState, prop: &str) -> bool {
-    if second_half(target) {
+fn relevant(target: BlockState, prop: &str, ignore_direction: bool) -> bool {
+    if second_half(target) || (ignore_direction && orientation(target, prop)) {
         return false;
     }
     let id = block_id(target);
@@ -55,15 +76,17 @@ pub fn first_difference(current: BlockState, target: BlockState) -> Option<&'sta
     if current.as_block_kind() != target.as_block_kind() {
         return Some("kind");
     }
-    PLACED_PROPS.iter().chain(TOGGLE_PROPS.iter()).copied().find(|p| relevant(target, p) && current.get_property(p) != target.get_property(p))
+    let loose = ignore_direction();
+    PLACED_PROPS.iter().chain(TOGGLE_PROPS.iter()).copied().find(|p| relevant(target, p, loose) && current.get_property(p) != target.get_property(p))
 }
 
 /// Same kind, right placement, but a toggle (open, repeater delay, comparator mode, lever)
 /// differs.
 pub fn needs_toggle(current: BlockState, target: BlockState) -> bool {
+    let loose = ignore_direction();
     current.as_block_kind() == target.as_block_kind()
-        && PLACED_PROPS.iter().all(|p| !relevant(target, p) || current.get_property(p) == target.get_property(p))
-        && TOGGLE_PROPS.iter().any(|p| relevant(target, p) && current.get_property(p) != target.get_property(p))
+        && PLACED_PROPS.iter().all(|p| !relevant(target, p, loose) || current.get_property(p) == target.get_property(p))
+        && TOGGLE_PROPS.iter().any(|p| relevant(target, p, loose) && current.get_property(p) != target.get_property(p))
 }
 
 /// A bottom/top slab where the plan wants a double slab: place a second slab onto it.
@@ -93,6 +116,19 @@ mod tests {
         assert_eq!(first_difference(a, c), Some("facing"));
         let fence = state("oak_fence", &[("north", "true")]);
         assert!(matches(fence, state("oak_fence", &[])));
+    }
+
+    #[test]
+    fn ignoring_direction_accepts_wrong_facing_but_not_wrong_blocks() {
+        let north = state("oak_stairs", &[("facing", "north"), ("half", "bottom")]);
+        let east_top = state("oak_stairs", &[("facing", "east"), ("half", "top")]);
+        assert!(!matches_as(north, east_top, false));
+        assert!(matches_as(north, east_top, true));
+        let x = state("oak_log", &[("axis", "x")]);
+        assert!(matches_as(x, state("oak_log", &[("axis", "y")]), true));
+        assert!(!matches_as(x, state("birch_log", &[("axis", "x")]), true));
+        let bottom = state("stone_slab", &[("type", "bottom")]);
+        assert!(!matches_as(bottom, state("stone_slab", &[("type", "top")]), true), "slab halves aren't a direction");
     }
 
     #[test]

@@ -2,7 +2,6 @@
 
 use std::{
     collections::{HashMap, HashSet, VecDeque},
-    path::Path,
     str::FromStr,
     time::Duration,
 };
@@ -24,15 +23,15 @@ use crate::{
     schematic::{self, Transform, items_for_block},
 };
 
-/// Chat lines about `schematics/<name>.litematic` turned by `transform`: size, blocks,
-/// materials, what survival needs scaffolding for, and rough build times for one bot.
+/// Chat lines about the schematic `name` (any known format) turned by `transform`: size,
+/// blocks, materials, what survival needs scaffolding for, and rough build times for one bot.
 pub fn preview(name: &str, transform: Transform) -> eyre::Result<Vec<String>> {
-    let path = format!("{}/{name}.litematic", crate::SCHEMATICS);
-    if !Path::new(&path).exists() {
-        eyre::bail!("there's no {name}.litematic; upload it with the mod or copy it into the schematics folder");
-    }
+    let Some(path) = schematic::find(name) else {
+        eyre::bail!("there's no schematic called {name}; upload it with the mod or copy it into the schematics folder");
+    };
     let (plan, unknown) = schematic::load_plan(&path, BlockPos::new(0, 0, 0), transform)?;
     let build = &config::get().build;
+    let plan = if build.map_art_mode { super::options::map_art(plan) } else { plan };
     let creative_per_min = build.preview_creative_per_min * build.max_places_per_tick.max(1) as f64;
     Ok(summarize(name, &plan, &unknown, creative_per_min, build.preview_survival_per_min))
 }

@@ -13,7 +13,7 @@ use azalea::{BlockPos, Vec3, client_chat::ChatPacket, prelude::*};
 use crate::{
     SCHEMATICS,
     auth::{Role, valid_player_name},
-    build, craft, farm, gamemode, guard, home, inventory, jobs, mine,
+    build, craft, elytra, farm, gamemode, guard, inventory, jobs, memory, mine, selection, settings, waypoints,
     nav::{self, Opts, Target, find_player, stop},
     outbox::{self, add_watcher, say},
     schematic::{self, Mirror, Transform},
@@ -151,12 +151,14 @@ struct Order<'a> {
     sender: String,
 }
 
-const HELP: &str = "Commands: status stop come [x y z] | follow [player] | goto x y z / x z / y / player <name> | home, sethome [x y z] | \
-    mine <blocks|alias> [count] | mine here [branch|strip] [north|south|east|west] | mine stairs y=<level> | chop | farm [radius] | \
-    guard [radius] [x y z] | give [player] | deposit [all [except gear,food]] [item] [count] [in <chest>] | \
+const HELP: &str = "Commands: status stop pause unpause come [x y z] | follow [player] | goto x y z / x z / y / player <name> / <block> | \
+    axis | surface | runaway [n] | thisway <n> | explore [x z] | elytra x z [y] | home, sethome [x y z] | wp save|goto|list|delete <name> | \
+    find <block> | memory | mine <blocks|alias> [count] | mine here [branch|strip] [dir] | mine stairs y=<level> | tunnel [h w d] | chop | \
+    farm [radius] | guard [radius] [x y z] | give [player] | deposit [all [except gear,food]] [item] [count] [in <chest>] | \
     withdraw <item|all> [count] [from <chest>] | sort | craft <item> [count] | smelt [item] [count] | \
-    build <file> [x y z] [rot=90] [mirror=lr|fb] | build preview <file> | clear x1 y1 z1 x2 y2 z2 | resume | buildinfo | \
-    supply add [name] x y z, remove, list, clear | creative auto|on|off | materials <file> | schematics | bots | auth/unauth <player> | authlist";
+    build <file> [x y z] [rot=90] [mirror=lr|fb] | build preview <file> | sel ... (help sel) | clear x1 y1 z1 x2 y2 z2 | resume | buildinfo | \
+    supply add [name] x y z, remove, list, clear | creative auto|on|off | set [key] [value] | materials <file> | schematics | bots | \
+    auth/unauth <player> | authlist";
 
 impl Order<'_> {
     fn is_leader(&self) -> bool {
@@ -203,6 +205,7 @@ impl Order<'_> {
         let args: Vec<&str> = rest.split_whitespace().collect();
         let (bot, state) = (self.bot, self.state);
         match word.to_ascii_lowercase().as_str() {
+            "help" if self.once() && args.first().is_some_and(|a| a.eq_ignore_ascii_case("sel")) => self.reply.send(state, selection::HELP),
             "help" if self.once() => self.reply.send(state, HELP),
             "bots" | "hello" if self.once() => {
                 say(state, format!("/msg {} {}", self.sender, bots_line(self.swarm, self.role)));
@@ -243,6 +246,63 @@ impl Order<'_> {
                 self.ack(&format!("Going to {name}."));
                 tokio::spawn(nav::trip(bot.clone(), state.clone(), job, Target::Near(at, 2.), Opts::job(0), self.job_reply()));
             }
+            // `goto <block>`: one word that isn't a number.
+            "goto" if args.len() == 1 && args[0].parse::<f64>().is_err() => {
+                let name = args[0].to_ascii_lowercase();
+                let job = self.new_job(&format!("goto {name}"), Mode::Goto);
+                self.ack(&format!("Looking for {name}."));
+                tokio::spawn(memory::goto_block(bot.clone(), state.clone(), job, name, self.job_reply()));
+            }
+            "find" if self.once() => {
+                let Some(name) = args.first() else { eyre::bail!("find <block>") };
+                self.reply.send(state, &memory::find_line(bot, name)?);
+            }
+            "memory" if self.once() => self.reply.send(state, &memory::memory_line()),
+            "explore" => {
+                let origin = match parse_coords(&args)? {
+                    Some(Coords::Xz(x, z)) => (x, z),
+                    None => {
+                        let here = BlockPos::from(bot.position()?);
+                        (here.x, here.z)
+                    }
+                    Some(_) => eyre::bail!("explore [x z]"),
+                };
+                // Remembered with its centre, so a reconnect keeps the same spiral.
+                let job = self.new_job(&format!("explore {} {}", origin.0, origin.1), Mode::Goto);
+                self.ack("Exploring.");
+                tokio::spawn(memory::explore(bot.clone(), state.clone(), job, Some(origin), self.job_reply()));
+            }
+            "tunnel" => {
+                let size = mine::parse_tunnel_size(&args).map_err(|e| eyre::eyre!(e))?;
+                let job = self.new_job(command, Mode::Mine);
+                self.ack("Tunnelling.");
+                tokio::spawn(mine::tunnel(bot.clone(), state.clone(), job, size, self.job_reply()));
+            }
+            "elytra" => {
+                let n: Vec<i32> = args.iter().map(|a| a.parse::<f64>().map(|v| v.floor() as i32)).collect::<Result<_, _>>().map_err(|_| eyre::eyre!("elytra x z [y]"))?;
+                let (x, z, y) = match n[..] {
+                    [x, z] => (x, z, None),
+                    [x, z, y] => (x, z, Some(y)),
+                    _ => eyre::bail!("elytra x z [y]"),
+                };
+                if !elytra::can_elytra(bot) {
+                    eyre::bail!("I can't fly: I need an elytra and firework rockets, and not to be in creative");
+                }
+                let job = self.new_job(command, Mode::Goto);
+                self.ack("Taking off.");
+                let (bot, state, reply) = (bot.clone(), state.clone(), self.job_reply());
+                tokio::spawn(async move {
+                    let keep_going = || state.current(job);
+                    let pos = BlockPos::new(x, y.unwrap_or(64), z);
+                    elytra::elytra_to(&bot, &state, pos, &keep_going).await;
+                    // Walk the last stretch (or the whole way, if the flight never started).
+                    let target = match y {
+                        Some(_) => Target::Block(pos),
+                        None => Target::XZ(x, z),
+                    };
+                    nav::trip(bot, state, job, target, Opts::job(0), reply).await;
+                });
+            }
             "goto" => {
                 let target = match parse_coords(&args)? {
                     Some(Coords::Xyz(x, y, z)) => Target::Block(BlockPos::new(x, y, z)),
@@ -253,6 +313,36 @@ impl Order<'_> {
                 let job = self.new_job(command, Mode::Goto);
                 self.ack("Going there.");
                 tokio::spawn(nav::trip(bot.clone(), state.clone(), job, target, Opts::job(0), self.job_reply()));
+            }
+            "axis" => {
+                let job = self.new_job("axis", Mode::Goto);
+                self.ack("Going to the nearest axis.");
+                tokio::spawn(nav::trip(bot.clone(), state.clone(), job, Target::Axis, Opts::walk(0), self.job_reply()));
+            }
+            "runaway" | "invert" => {
+                let dist = match args.first() {
+                    Some(d) => d.parse::<f64>().ok().filter(|d| (1.0..=10_000.0).contains(d)).ok_or_else(|| eyre::eyre!("runaway [blocks]"))?,
+                    None => 50.,
+                };
+                let from = bot.position()?;
+                let job = self.new_job(&format!("runaway {dist:.0}"), Mode::Goto);
+                self.ack(&format!("Getting {dist:.0} blocks away."));
+                tokio::spawn(nav::trip(bot.clone(), state.clone(), job, Target::RunAway(from, dist), Opts::job(0), self.job_reply()));
+            }
+            "surface" | "top" => {
+                let job = self.new_job("surface", Mode::Goto);
+                self.ack("Heading for open sky.");
+                tokio::spawn(nav::trip(bot.clone(), state.clone(), job, Target::Surface, Opts::job(0), self.job_reply()));
+            }
+            "thisway" | "forward" => {
+                let n = args.first().and_then(|n| n.parse::<i32>().ok()).filter(|n| (1..=100_000).contains(n)).ok_or_else(|| eyre::eyre!("thisway <blocks>"))?;
+                let job = self.new_job(&format!("thisway {n}"), Mode::Goto);
+                self.ack(&format!("Going {n} blocks this way."));
+                tokio::spawn(nav::trip(bot.clone(), state.clone(), job, Target::Forward(n), Opts::job(0), self.job_reply()));
+            }
+            "pause" => {
+                nav::pause(bot, state);
+                self.ack("Paused. Send unpause to carry on.");
             }
             "follow" => {
                 let target = args.first().map_or(self.sender.as_str(), |s| s);
@@ -354,6 +444,91 @@ impl Order<'_> {
                 self.ack(&format!("Bringing {to} what I've got."));
                 tokio::spawn(survival::give_items(bot.clone(), state.clone(), job, to, self.reply.clone()));
             }
+            "set" if self.once() => {
+                let text = match args.first().map(|a| a.to_ascii_lowercase()).as_deref() {
+                    None | Some("modified" | "mod" | "m") => {
+                        let changed = settings::modified();
+                        if changed.is_empty() {
+                            "All settings are at their defaults.".to_string()
+                        } else {
+                            format!("Changed: {}", changed.iter().map(|(k, v)| format!("{k} = {v}")).collect::<Vec<_>>().join(", "))
+                        }
+                    }
+                    Some("save") => {
+                        crate::config::save()?;
+                        "Saved botswarm.toml.".to_string()
+                    }
+                    Some("load") => {
+                        crate::config::reload().map_err(|e| eyre::eyre!(e))?;
+                        "Reloaded botswarm.toml.".to_string()
+                    }
+                    Some("toggle") => {
+                        let Some(key) = args.get(1) else { eyre::bail!("set toggle <key>") };
+                        settings::toggle(key).map_err(|e| eyre::eyre!(e))?
+                    }
+                    Some("reset") => {
+                        let Some(key) = args.get(1) else { eyre::bail!("set reset <key|all>") };
+                        settings::reset(key).map_err(|e| eyre::eyre!(e))?
+                    }
+                    Some(_) if args.len() == 1 => settings::describe(args[0]).ok_or_else(|| eyre::eyre!("there's no setting called {}", args[0]))?,
+                    Some(_) => settings::set(args[0], &args[1..].join(" ")).map_err(|e| eyre::eyre!(e))?,
+                };
+                self.reply.send(state, &text);
+            }
+            "wp" | "waypoint" | "waypoints" => {
+                let sub = args.first().map(|a| a.to_ascii_lowercase());
+                match sub.as_deref() {
+                    Some("goto") => {
+                        let Some(name) = args.get(1) else { eyre::bail!("wp goto <name|tag>") };
+                        let wp = waypoints::resolve(name, &waypoints::dimension(bot)).map_err(|e| eyre::eyre!(e))?;
+                        let job = self.new_job(&format!("wp goto {name}"), Mode::Goto);
+                        self.ack(&format!("Going to {}.", wp.name));
+                        tokio::spawn(nav::trip(bot.clone(), state.clone(), job, Target::Block(wp.pos), Opts::job(0), self.job_reply()));
+                    }
+                    _ if !self.once() => {}
+                    Some("save") => {
+                        let Some(name) = args.get(1) else { eyre::bail!("wp save <name> [x y z] [tag]") };
+                        let mut rest: Vec<&str> = args[2..].to_vec();
+                        let tag = match rest.last().and_then(|t| waypoints::Tag::parse(t)) {
+                            Some(t) => {
+                                rest.pop();
+                                t
+                            }
+                            None => waypoints::Tag::User,
+                        };
+                        let pos = match parse_coords(&rest)? {
+                            Some(Coords::Xyz(x, y, z)) => BlockPos::new(x, y, z),
+                            None => BlockPos::from(bot.position()?),
+                            Some(_) => eyre::bail!("wp save <name> [x y z] [tag]"),
+                        };
+                        waypoints::save(name, pos, &waypoints::dimension(bot), tag)?;
+                        self.reply.send(state, &format!("Saved {name} at {} {} {}.", pos.x, pos.y, pos.z));
+                    }
+                    Some("delete" | "remove" | "del") => {
+                        let Some(name) = args.get(1) else { eyre::bail!("wp delete <name>") };
+                        let n = waypoints::delete(name)?;
+                        self.reply.send(state, &if n == 0 { format!("No waypoint named {name}.") } else { format!("Deleted {name}.") });
+                    }
+                    Some("clear") => {
+                        let tag = args.get(1).and_then(|t| waypoints::Tag::parse(t)).ok_or_else(|| eyre::eyre!("wp clear <home|death|bed|user>"))?;
+                        let n = waypoints::clear(tag)?;
+                        self.reply.send(state, &format!("Deleted {n} {tag} waypoints."));
+                    }
+                    Some("list") | None => {
+                        let tag = args.get(1).and_then(|t| waypoints::Tag::parse(t));
+                        let list = waypoints::list(tag);
+                        self.reply.send(
+                            state,
+                            &if list.is_empty() {
+                                "No waypoints yet. Save one: wp save <name>".into()
+                            } else {
+                                format!("Waypoints: {}", list.iter().map(|w| w.to_string()).collect::<Vec<_>>().join("; "))
+                            },
+                        );
+                    }
+                    _ => eyre::bail!("wp save|goto|list|delete|clear"),
+                }
+            }
             "sethome" => {
                 let pos = match parse_coords(&args)? {
                     Some(Coords::Xyz(x, y, z)) => BlockPos::new(x, y, z),
@@ -361,12 +536,12 @@ impl Order<'_> {
                     None => BlockPos::from(bot.position()?),
                 };
                 if self.once() {
-                    home::set(pos)?;
+                    waypoints::save("home", pos, &waypoints::dimension(bot), waypoints::Tag::Home)?;
                     self.reply.send(state, &format!("Home set to {} {} {}.", pos.x, pos.y, pos.z));
                 }
             }
             "home" => {
-                let Some(pos) = home::get() else { eyre::bail!("no home yet; set one with sethome [x y z]") };
+                let Some(pos) = waypoints::home() else { eyre::bail!("no home yet; set one with sethome [x y z]") };
                 let job = self.new_job("home", Mode::Goto);
                 self.ack("Going home.");
                 tokio::spawn(nav::trip(bot.clone(), state.clone(), job, Target::Block(pos), Opts::job(0), self.job_reply()));
@@ -422,6 +597,12 @@ impl Order<'_> {
                 let job = self.shared_build(&key, || Ok(build::Build::clear_box(key.clone(), a, b)))?;
                 self.start_build(&key, job, &format!("Clearing {volume} blocks."));
             }
+            // A paused bot picks its order back up; otherwise `resume` restarts saved builds.
+            "resume" | "unpause" if state.paused.load(SeqCst) => {
+                nav::unpause(state);
+                self.ack("Carrying on.");
+            }
+            "unpause" => self.ack("I'm not paused."),
             "resume" if args.first() == Some(&"clear") => {
                 if self.once() {
                     for (_, command) in jobs::saved() {
@@ -472,8 +653,23 @@ impl Order<'_> {
                 let summary = show_materials(rest)?;
                 self.reply.send(state, &summary);
             }
+            "sel" if selection::builds(&args) => {
+                let order = selection::order(&self.swarm.selections, &args, self.sender_pos().map(BlockPos::from))?;
+                let (key, ack) = (order.key.clone(), order.ack.clone());
+                let job = self.shared_build(&key, || order.make())?;
+                self.start_build(&key, job, &ack);
+            }
+            "sel" if self.once() => {
+                let sender = self.sender_pos().map(BlockPos::from);
+                let world = bot.world().ok();
+                let text = {
+                    let guard = world.as_ref().map(|w| w.read());
+                    selection::edit(&self.swarm.selections, &args, sender, guard.as_deref())?
+                };
+                self.reply.send(state, &text);
+            }
             "schematics" if self.once() => {
-                let names = list_schematics();
+                let names = schematic::list();
                 self.reply.send_either(
                     state,
                     &format!("@bc schem {}", names.join(",")),
@@ -575,7 +771,7 @@ impl Order<'_> {
             && args[1].parse::<f64>().is_err();
         let args = if preview { &args[1..] } else { args };
         let Some(file) = args.first() else { eyre::bail!("build <file> [x y z] [rot=0|90|180|270] [mirror=none|lr|fb]") };
-        let name = file.trim_end_matches(".litematic");
+        let name = schematic::base_name(file);
         if !upload::valid_name(name) {
             eyre::bail!("send a file name from the schematics folder, like: build house");
         }
@@ -614,10 +810,8 @@ impl Order<'_> {
             Some(_) => eyre::bail!("the build origin needs x y z"),
             None => BlockPos::from(self.sender_pos().ok_or_else(|| eyre::eyre!("I can't see you; add the origin: build {name} x y z"))?),
         };
-        let path = format!("{SCHEMATICS}/{name}.litematic");
-        if !Path::new(&path).exists() {
-            eyre::bail!("there's no {name}.litematic; upload it with the mod or copy it into the schematics folder");
-        }
+        let path = schematic::find(name)
+            .ok_or_else(|| eyre::eyre!("there's no schematic called {name}; upload it with the mod or copy it into the schematics folder"))?;
         // The same canonical command from every bot (and from `resume`) means one shared build.
         let mirror = match transform.mirror {
             Mirror::None => "none",
@@ -636,7 +830,7 @@ impl Order<'_> {
             if !unknown.is_empty() {
                 self.reply.send(self.state, &format!("Skipping blocks this version doesn't know: {}", unknown.join(", ")));
             }
-            Ok(build::Build::new(name.to_string(), key.clone(), plan))
+            Ok(build::Build::from_schematic(name.to_string(), key.clone(), plan))
         })?;
         let total = job.total();
         self.start_build(&key, job, &format!("Building {name} at {} {} {} ({total} blocks to check).", origin.x, origin.y, origin.z));
@@ -738,25 +932,15 @@ fn parse_coords(args: &[&str]) -> eyre::Result<Option<Coords>> {
     })
 }
 
-fn list_schematics() -> Vec<String> {
-    let mut names: Vec<String> = std::fs::read_dir(SCHEMATICS)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter_map(|e| e.file_name().to_str()?.strip_suffix(".litematic").map(String::from))
-        .collect();
-    names.sort();
-    names
-}
-
-/// Read schematics/<name>.litematic, print and save its full material list, and return a
+/// Read a schematic (any format), print and save its full material list, and return a
 /// one-line summary for chat.
 fn show_materials(name: &str) -> eyre::Result<String> {
-    let name = name.trim().trim_end_matches(".litematic");
+    let name = schematic::base_name(name.trim());
     if !upload::valid_name(name) {
         eyre::bail!("send a file name from the schematics folder, like: materials house");
     }
-    let materials = schematic::load_materials(&format!("{SCHEMATICS}/{name}.litematic"))?;
+    let path = schematic::find(name).ok_or_else(|| eyre::eyre!("there's no schematic called {name}"))?;
+    let materials = schematic::load_materials(&path)?;
     let list: String = materials.iter().map(|(item, n)| format!("{n:>6}  {}\n", item.trim_start_matches("minecraft:"))).collect();
     tracing::info!("material list for {name}:\n{list}");
     let list_file = format!("{SCHEMATICS}/{name}.materials.txt");

@@ -18,8 +18,16 @@ Everything travels through normal Minecraft chat, so it works on any server with
 | `come [x y z]` | any | Walk to the sender, or to the given coordinates |
 | `follow [player]` | any | Follow the sender, or the named player |
 | `goto x y z` / `goto x z` / `goto y` | any | Baritone-style goto: digs, pillars and bridges if it has to |
+| `goto <block>` / `find <block>` / `memory` | any | Go to the nearest known block of a kind (ids or mine aliases); list the nearest known ones (`Nearest <name>: x y z (Nm), ...`); summary of what's remembered |
+| `axis` / `surface` (`top`) / `runaway [n]` (`invert`) / `thisway <n>` / `explore [x z]` | any | Nearest axis or diagonal; open sky; at least n blocks away (default 50); n blocks forward; explore unseen chunks until stopped. Replies as for `goto`. |
+| `elytra x z [y]` | any | Fly there with an elytra and rockets (survival only), then walk |
+| `pause` / `unpause` | any | Hold the current order without moving / carry on. `resume` also unpauses a paused bot. |
+| `wp save <name> [x y z] [home\|death\|bed\|user]` / `wp goto <name\|tag>` / `wp list [tag]` / `wp delete <name>` / `wp clear <tag>` | any | Waypoints, stored per dimension in `waypoints.txt` |
+| `tunnel [h w d]` | any | Dig straight ahead (default 1x2 until stopped; height 2-6, width 1-32) |
+| `sel ...` | any | Baritone selections: `sel pos1/pos2 [x y z]`, `sel list/undo/clear`, `sel expand/contract/shift [all\|newest\|oldest] <dir> <n>`, `sel fill/walls/shell/sphere/hsphere <block>`, `sel cylinder/hcylinder <block> [x\|y\|z]`, `sel cleararea`, `sel replace <from...> <to>`, `sel copy [x y z]`, `sel paste [x y z]`. Builds save as `sel <op> ... @ x1 y1 z1 x2 y2 z2 ...` |
+| `set [key] [value]` / `set toggle <key>` / `set reset <key\|all>` / `set modified` / `set save` / `set load` | any | Read or change botswarm.toml settings at runtime (dotted keys, bare keys or Baritone names) |
 | `goto player <name>` | any | Go to the named player's current position (they must be within the bot's view distance) |
-| `sethome [x y z]` | any | Save the home position (default: where the bot stands). One home shared by every bot, kept in `home.txt`. |
+| `sethome [x y z]` | any | Save the home position (default: where the bot stands): the waypoint named `home` in `waypoints.txt`, shared by every bot |
 | `home` | any | Go to the saved home |
 | `mine <targets> [count]` | any | Mine blocks and collect the drops. `<targets>` is a comma-separated list of block ids (`diamond_ore,deepslate_diamond_ore`) or an alias (`logs`, `ores`, `diamonds`, `iron`, `coal`, `gold`, `redstone`, `lapis`, `emerald`, `copper`, `quartz`, `debris`, `stone`). `count` defaults to unlimited (stops when the inventory is full). |
 | `mine here [branch\|strip] [x y z] [north\|south\|east\|west]` | any | Branch mine (main tunnel with side branches left and right) or strip mine (parallel tunnels to the right), starting at x y z (default: the bot's position) and heading the given way (default: where the bot faces). Remembered as `mine here <pattern> x y z <dir>`, so a reconnect resumes it. Mines exposed ores with their veins and places torches it carries. |

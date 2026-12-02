@@ -32,13 +32,19 @@
 //! build doesn't need goes into them first). In creative, materials appear on demand, the
 //! bots fly, and floating blocks are placed against thin air, so there's no scaffolding.
 //!
+//! Baritone's builder settings apply on top (see [`options`]): ignored blocks, substitutes,
+//! never breaking existing blocks, ignoring direction, building in bands of layers, map art,
+//! and repeating the finished plan at an offset.
+//!
 //! - [`classify`]: block categories
 //! - [`order`]: what each block needs, and what has to be in place before it
+//! - [`options`]: the Baritone builder settings
 //! - [`progress`]: speed, time left, the layer in progress
 //! - [`preview`]: `build preview`: what a schematic takes, before building it
 //! - [`worker`]: what one bot does with its tasks
 
 mod classify;
+mod options;
 mod order;
 mod preview;
 mod progress;
@@ -46,12 +52,20 @@ mod worker;
 
 use std::{
     collections::{HashMap, HashSet},
+    sync::atomic::{AtomicU32, Ordering::Relaxed},
     time::{Duration, Instant},
 };
 
-use azalea::{BlockPos, Vec3, block::BlockState, physics::collision::BlockWithShape, registry::builtin::ItemKind, world::World};
+use azalea::{
+    BlockPos, Vec3,
+    block::BlockState,
+    physics::collision::BlockWithShape,
+    registry::builtin::{BlockKind, ItemKind},
+    world::World,
+};
 use classify::{THROWAWAY, clearable, is_air, is_scaffold, item_for, replaceable, scaffold_column, scaffold_state};
-use order::{Need, falls, flood_sources, free_below, is_fluid, is_piston, near_piston, need, powers, waits_for};
+use options::Rules;
+use order::{Need, falls, flood_sources, free_below, is_fluid, is_piston, near_piston, powers, waits_for};
 use parking_lot::Mutex;
 use progress::{Rate, combined, current_layer, short_duration, time_left};
 pub use preview::preview;
@@ -79,11 +93,18 @@ pub struct Build {
     pub name: String,
     /// The canonical command that started it (also its key in jobs.txt).
     pub key: String,
+    /// The plan as given; copies made by `build_repeat` are this shifted by [`Build::shift`].
     plan: Vec<(BlockPos, BlockState)>,
     /// Plan index per position.
     index: HashMap<BlockPos, usize>,
     /// Plan blocks per layer (y).
     layers: HashMap<i32, usize>,
+    /// The plan's lowest and highest layer, for building in bands of layers.
+    min_y: i32,
+    max_y: i32,
+    rules: Rules,
+    /// Which copy of a repeated build is in progress (0: the plan itself).
+    round: AtomicU32,
     inner: Mutex<Inner>,
 }
 
@@ -214,17 +235,41 @@ struct Inner {
     rescan_soon: bool,
     /// Liquid tasks no bot could do at the last look, for want of a bucket.
     no_bucket: usize,
+    /// `sel replace`: plan indices whose spot held a block being replaced when first seen.
+    claimed: HashSet<usize>,
 }
 
 impl Build {
-    /// A build of `plan`. Scaffolding a previous run of the same build left up (recorded under
-    /// `key`) is picked up again, so it still comes down at the end.
+    /// A build of `plan`, with the `[build]` settings as they are now. Scaffolding a previous
+    /// run of the same build left up (recorded under `key`) is picked up again, so it still
+    /// comes down at the end.
     pub fn new(name: String, key: String, plan: Vec<(BlockPos, BlockState)>) -> Self {
+        Build::with_rules(name, key, plan, Rules::from_config(&config::get().build))
+    }
+
+    /// A build of a schematic file's plan: like [`Build::new`], with map art mode applied.
+    pub fn from_schematic(name: String, key: String, plan: Vec<(BlockPos, BlockState)>) -> Self {
+        let plan = if config::get().build.map_art_mode { options::map_art(plan) } else { plan };
+        Build::new(name, key, plan)
+    }
+
+    /// `sel replace`: `plan` only applies where the world holds one of `from` when the spot
+    /// is first seen. Each block is put back right after it's dug, so an interruption leaves
+    /// at most a hole or two.
+    pub fn replacing(name: String, key: String, plan: Vec<(BlockPos, BlockState)>, from: HashSet<BlockKind>) -> Self {
+        let mut rules = Rules::from_config(&config::get().build);
+        rules.replace = Some(from);
+        Build::with_rules(name, key, plan, rules)
+    }
+
+    fn with_rules(name: String, key: String, plan: Vec<(BlockPos, BlockState)>, rules: Rules) -> Self {
         let remaining = (0..plan.len()).collect();
         let mut layers: HashMap<i32, usize> = HashMap::new();
         for (pos, _) in &plan {
             *layers.entry(pos.y).or_default() += 1;
         }
+        let min_y = layers.keys().copied().min().unwrap_or(0);
+        let max_y = layers.keys().copied().max().unwrap_or(0);
         let scaffold: HashSet<BlockPos> = jobs::scaffold(&key).into_iter().collect();
         if !scaffold.is_empty() {
             tracing::info!(build = %name, blocks = scaffold.len(), "picking up scaffolding from before");
@@ -236,6 +281,10 @@ impl Build {
             plan,
             index,
             layers,
+            min_y,
+            max_y,
+            rules,
+            round: AtomicU32::new(0),
             inner: Mutex::new(Inner {
                 remaining,
                 verified: false,
@@ -256,6 +305,7 @@ impl Build {
                 last_missing_report: None,
                 rescan_soon: false,
                 no_bucket: 0,
+                claimed: HashSet::new(),
             }),
         }
     }
@@ -271,6 +321,50 @@ impl Build {
             }
         }
         Build::new("clear".into(), key, plan)
+    }
+
+    /// How far the copy in progress sits from the plan (`build_repeat`).
+    fn shift(&self) -> BlockPos {
+        self.rules.repeat.shift(self.round.load(Relaxed))
+    }
+
+    /// Plan entry `i` of the copy in progress.
+    fn at(&self, i: usize) -> (BlockPos, BlockState) {
+        let (pos, state) = self.plan[i];
+        (pos + self.shift(), state)
+    }
+
+    /// The plan index for a world position in the copy in progress.
+    fn index_of(&self, pos: BlockPos) -> Option<usize> {
+        self.index.get(&(pos - self.shift())).copied()
+    }
+
+    /// " (copy 3)" while a repeated build is past its first copy.
+    fn copy_label(&self) -> String {
+        match self.round.load(Relaxed) {
+            0 => String::new(),
+            n => format!(" (copy {})", n + 1),
+        }
+    }
+
+    /// The copy in progress is done: start on the next one, if `build_repeat` asks for one.
+    fn next_copy(&self, inner: &mut Inner) -> bool {
+        let round = self.round.load(Relaxed);
+        if !self.rules.repeat.another_after(round) {
+            return false;
+        }
+        self.round.store(round + 1, Relaxed);
+        inner.remaining = (0..self.plan.len()).collect();
+        inner.verified = false;
+        inner.leases.clear();
+        inner.failures.clear();
+        inner.unanswered.clear();
+        inner.claimed.clear();
+        inner.scan = None;
+        inner.stats = Stats::default();
+        inner.last_reported_pct = 0;
+        tracing::info!(build = %self.name, copy = round + 2, shift = ?self.shift(), "repeating the build");
+        true
     }
 
     pub fn total(&self) -> usize {
@@ -316,7 +410,7 @@ impl Build {
     /// For `status`: "building house 1234/5000 (24%) ~12m left".
     fn activity(&self) -> String {
         let eta = self.eta().map(|d| format!(" ~{} left", short_duration(d))).unwrap_or_default();
-        format!("building {} {} ({}%){eta}", self.name, self.progress(), self.percent())
+        format!("building {}{} {} ({}%){eta}", self.name, self.copy_label(), self.progress(), self.percent())
     }
 
     fn release(&self, key: Key) {
@@ -359,8 +453,8 @@ impl Build {
     fn matches_now(&self, key: Key, world: &World) -> bool {
         match key {
             Key::Plan(i) => {
-                let (pos, target) = self.plan[i];
-                world.get_block_state(pos).is_some_and(|s| need(s, target) == Need::Done)
+                let (pos, target) = self.at(i);
+                world.get_block_state(pos).is_some_and(|s| self.rules.need(s, target) == Need::Done)
             }
             Key::Scaffold(_) | Key::Plug(_) => true,
         }
@@ -408,11 +502,14 @@ impl Build {
         let mut unloaded = Vec::new();
         let mut stats = Stats::default();
         inner.rescan_soon = false;
+        let shift = self.shift();
+        let replacing = self.rules.replace.is_some();
         // Blocks still needing work per layer, for the layer-in-progress report.
         let (mut dig_layers, mut place_layers): (HashMap<i32, usize>, HashMap<i32, usize>) = Default::default();
-        let mut work: Vec<(usize, Need)> = Vec::new();
+        // Plan index, what it needs, and the block to end up there (after substitutes).
+        let mut work: Vec<(usize, Need, BlockState)> = Vec::new();
         for &i in &inner.remaining {
-            let (pos, target) = self.plan[i];
+            let (pos, target) = self.at(i);
             let Some(current) = world.get_block_state(pos) else {
                 stats.unloaded += 1;
                 if unloaded.len() < UNLOADED_SAMPLE {
@@ -424,25 +521,31 @@ impl Build {
             if is_air(target) && inner.scaffold.contains(&pos) {
                 continue;
             }
-            match need(current, target) {
+            // `sel replace` decides each spot the first time it's seen: once dug, it no
+            // longer holds the block being replaced.
+            if replacing && !inner.claimed.contains(&i) {
+                if !self.rules.replaces(current) {
+                    done.insert(i);
+                    continue;
+                }
+                inner.claimed.insert(i);
+            }
+            match self.rules.need(current, target) {
                 Need::Done => {
                     done.insert(i);
                 }
-                n => work.push((i, n)),
+                n => work.push((i, n, self.rules.resolve(current, target))),
             }
         }
         // Blocks still to be placed: others may have to wait for them.
-        let will_place = |i: usize, n: Need| {
-            let target = self.plan[i].1;
-            n == Need::Place || (n == Need::Dig && !is_air(target) && item_for(target).is_some())
-        };
-        let pending: HashSet<BlockPos> = work.iter().filter(|&&(i, n)| will_place(i, n)).map(|&(i, _)| self.plan[i].0).collect();
+        let will_place = |n: Need, target: BlockState| n == Need::Place || (n == Need::Dig && !is_air(target) && item_for(target).is_some());
+        let pending: HashSet<BlockPos> = work.iter().filter(|&&(_, n, t)| will_place(n, t)).map(|&(i, ..)| self.at(i).0).collect();
         let pistons: HashSet<BlockPos> =
-            work.iter().filter(|&&(i, n)| will_place(i, n) && is_piston(self.plan[i].1)).map(|&(i, _)| self.plan[i].0).collect();
-        let plan_at = |p: BlockPos| self.index.get(&p).map(|&j| self.plan[j].1);
+            work.iter().filter(|&&(_, n, t)| will_place(n, t) && is_piston(t)).map(|&(i, ..)| self.at(i).0).collect();
+        let plan_at = |p: BlockPos| self.index_of(p).map(|j| self.plan[j].1);
         let mut plugs: HashSet<BlockPos> = HashSet::new();
-        for (i, n) in work {
-            let (pos, target) = self.plan[i];
+        for (i, n, target) in work {
+            let pos = self.at(i).0;
             let key = Key::Plan(i);
             match n {
                 Need::Done => {}
@@ -467,8 +570,12 @@ impl Build {
                     }
                     // Liquid next to it would flood in: wait for the planned block holding it
                     // back, plug it if it's outside the plan and this spot stays empty, or put
-                    // the planned block straight back in.
+                    // the planned block straight back in. Replacing puts it straight back in
+                    // anyway, so the spot is never left without the block it's replacing.
                     let (mut blocked, mut refill) = (false, None);
+                    if replacing && !is_air(target) {
+                        refill = item_for(target).map(|item| (target, item));
+                    }
                     for side in flood_sources(pos) {
                         if !world.get_block_state(side).is_some_and(is_fluid) {
                             continue;
@@ -530,10 +637,22 @@ impl Build {
                 order: -(pos.y as i64),
             });
         }
+        // Building in layers: only the bands up to the first one with anything doable now
+        // (earlier bands stay in, in case something there needs redoing).
+        if let Some(layers) = self.rules.layers {
+            let max_failures = config::get().build.max_failures;
+            let given_up = |c: &Candidate| inner.failures.get(&c.key).is_some_and(|(n, ..)| *n >= max_failures);
+            let band = |y: i32| options::band(y, self.min_y + shift.y, self.max_y + shift.y, layers);
+            if let Some(current) = candidates.iter().filter(|c| !given_up(c)).map(|c| band(c.pos.y)).min() {
+                // Plugs hold liquid back from a dig in the band, wherever they sit.
+                candidates.retain(|c| matches!(c.key, Key::Plug(_)) || band(c.pos.y) <= current);
+                unsupported.retain(|p| band(p.y) <= current);
+            }
+        }
         inner.remaining.retain(|i| !done.contains(i));
         stats.done = self.plan.len() - inner.remaining.len();
         stats.layer = current_layer(&dig_layers, &place_layers)
-            .map(|(y, left)| Layer { y, left, total: self.layers.get(&y).copied().unwrap_or(left) });
+            .map(|(y, left)| Layer { y, left, total: self.layers.get(&(y - shift.y)).copied().unwrap_or(left) });
 
         // Scaffolding still to put up.
         inner.scaffold_todo.retain(|p| world.get_block_state(*p).is_some_and(replaceable));
@@ -583,27 +702,30 @@ impl Build {
 
         let inner_ref = &*inner;
         let can_take = |c: &Candidate| usable(inner_ref, c, now, max_failures, others, solo);
+        let has = |item: ItemKind| creative || inventory.contains_key(&item);
         let task_for = |c: &Candidate| -> Option<Task> {
             Some(match c.kind {
-                Kind::Mine { refill } => Task::Mine(c.key, c.pos, refill.filter(|(_, item)| creative || inventory.contains_key(item))),
+                Kind::Mine { refill } => Task::Mine(c.key, c.pos, refill.and_then(|(target, item)| self.placeable(c.key, target, item, has))),
                 Kind::Toggle => Task::Toggle(c.key, c.pos),
                 Kind::Pour { bucket, into } => {
-                    if !(creative || inventory.contains_key(&bucket)) {
+                    if !has(bucket) {
                         return None;
                     }
                     Task::Pour(c.key, c.pos, bucket, into)
                 }
                 Kind::Place { target, item, supported } => {
-                    let throwaway_spot = matches!(c.key, Key::Scaffold(_) | Key::Plug(_));
-                    // In creative any throwaway block can be conjured.
-                    let item = if !throwaway_spot { item } else if creative { throwaway.unwrap_or(item) } else { throwaway? };
                     // The cached flag goes stale as neighbours get placed; recheck the cheap way.
-                    let supported = supported || place::has_support(world, c.pos);
-                    if !(creative || inventory.contains_key(&item)) || !(supported || airplace) {
+                    if !(supported || airplace || place::has_support(world, c.pos)) {
                         return None;
                     }
-                    let target = if throwaway_spot { scaffold_state(item) } else { target };
-                    Task::Place(c.key, c.pos, target, item)
+                    if matches!(c.key, Key::Scaffold(_) | Key::Plug(_)) {
+                        // In creative any throwaway block can be conjured.
+                        let item = if creative { throwaway.unwrap_or(item) } else { throwaway? };
+                        Task::Place(c.key, c.pos, scaffold_state(item), item)
+                    } else {
+                        let (target, item) = self.placeable(c.key, target, item, has)?;
+                        Task::Place(c.key, c.pos, target, item)
+                    }
                 }
             })
         };
@@ -673,7 +795,8 @@ impl Build {
         }
         if floating && inner.scaffold_todo.is_empty() {
             // Prop up the lowest floating block with a column from the ground.
-            let planned: HashSet<BlockPos> = self.plan.iter().filter(|(_, s)| !is_air(*s)).map(|(p, _)| *p).collect();
+            let shift = self.shift();
+            let planned: HashSet<BlockPos> = self.plan.iter().filter(|(_, s)| !is_air(*s)).map(|(p, _)| *p + shift).collect();
             if let Some(column) = lowest.and_then(|p| scaffold_column(world, p, &planned)) {
                 for p in &column {
                     inner.scaffold.insert(*p);
@@ -708,6 +831,7 @@ impl Build {
                 inner.scan = None;
                 Task::Wait
             }
+            None if self.next_copy(&mut inner) => Task::Wait,
             None => {
                 inner.finished = true;
                 Task::Done
@@ -783,7 +907,9 @@ impl Build {
         let Some(scan) = inner_ref.scan.as_ref() else { return Vec::new() };
         let Some(lead) = scan.candidates.iter().find(|c| c.key == first) else { return Vec::new() };
         let mut stock = if creative { HashMap::new() } else { inventory.clone() };
-        if let Kind::Place { item, .. } = lead.kind
+        let in_stock = |stock: &HashMap<ItemKind, u32>, item: ItemKind| creative || stock.get(&item).is_some_and(|n| *n > 0);
+        if let Kind::Place { target, item, .. } = lead.kind
+            && let Some((_, item)) = self.placeable(lead.key, target, item, |it| in_stock(&stock, it))
             && let Some(n) = stock.get_mut(&item)
         {
             *n = n.saturating_sub(1);
@@ -798,11 +924,9 @@ impl Build {
             if !usable(inner_ref, c, now, max_failures, others, solo) || !(supported || airplace || place::has_support(world, c.pos)) {
                 continue;
             }
-            if !creative {
-                match stock.get_mut(&item) {
-                    Some(n) if *n > 0 => *n -= 1,
-                    _ => continue,
-                }
+            let Some((target, item)) = self.placeable(c.key, target, item, |it| in_stock(&stock, it)) else { continue };
+            if let Some(n) = stock.get_mut(&item) {
+                *n -= 1;
             }
             out.push((c.key, c.pos, target, item));
         }
@@ -812,6 +936,17 @@ impl Build {
             }
         }
         out
+    }
+
+    /// The block and item to place for a task: the scanned choice if the bot has it, else the
+    /// first `build_substitutes` alternative it has (Baritone takes the first one in the
+    /// inventory). `None` if it has none of them.
+    fn placeable(&self, key: Key, target: BlockState, item: ItemKind, has: impl Fn(ItemKind) -> bool) -> Option<(BlockState, ItemKind)> {
+        if has(item) {
+            return Some((target, item));
+        }
+        let Key::Plan(i) = key else { return None };
+        self.rules.alternatives(self.plan[i].1).into_iter().find(|(_, it)| has(*it))
     }
 
     fn failures_given_up(&self) -> Vec<BlockPos> {
@@ -855,8 +990,9 @@ impl Build {
         let s = inner.stats;
         let bots = inner.workers.values().filter(|t| now.saturating_duration_since(**t) < WORKER_TIMEOUT).count();
         let mut lines = vec![format!(
-            "{}: {}/{} done ({}%). To dig {}, to place {}{}{}{}{}{}. {} bot{} working.",
+            "{}{}: {}/{} done ({}%). To dig {}, to place {}{}{}{}{}{}. {} bot{} working.",
             self.name,
+            self.copy_label(),
             s.done,
             self.plan.len(),
             if self.plan.is_empty() { 100 } else { s.done * 100 / self.plan.len() },
@@ -927,7 +1063,7 @@ impl Build {
 
     fn key_pos(&self, key: Key) -> BlockPos {
         match key {
-            Key::Plan(i) => self.plan[i].0,
+            Key::Plan(i) => self.at(i).0,
             Key::Scaffold(p) | Key::Plug(p) => p,
         }
     }
@@ -1131,6 +1267,94 @@ mod tests {
         let inner = b.inner.lock();
         let c = inner.scan.as_ref().unwrap().candidates[0];
         assert!(matches!(c.kind, Kind::Mine { refill: Some((t, ItemKind::Stone)) } if t == stone), "{c:?}");
+    }
+
+    fn floor(y: i32) -> Vec<(BlockPos, BlockState)> {
+        let stone = state("stone", &[]);
+        (-8..8).flat_map(|x| (-8..8).map(move |z| (BlockPos::new(x, y, z), stone))).collect()
+    }
+
+    #[test]
+    fn layers_hold_back_later_bands() {
+        let p = BlockPos::new;
+        let stone = state("stone", &[]);
+        let (_partial, world) = world_with(&floor(63));
+        let plan = vec![(p(0, 64, 0), stone), (p(0, 65, 0), stone), (p(1, 66, 0), stone)];
+        let rules = Rules { layers: Some(options::Layers { top_down: false, height: 1 }), ..Rules::default() };
+        let b = Build::with_rules("t".into(), "layers test".into(), plan.clone(), rules);
+        b.scan(&mut b.inner.lock(), &world);
+        assert_eq!(listed(&b), vec![Key::Plan(0)]);
+        world.chunks.set_block_state(p(0, 64, 0), stone);
+        b.scan(&mut b.inner.lock(), &world);
+        assert_eq!(listed(&b), vec![Key::Plan(1)]);
+
+        // Top down starts with the highest band.
+        let rules = Rules { layers: Some(options::Layers { top_down: true, height: 2 }), ..Rules::default() };
+        let b = Build::with_rules("t".into(), "layers test".into(), plan, rules);
+        b.scan(&mut b.inner.lock(), &world);
+        let mut keys = listed(&b);
+        keys.sort_by_key(|k| format!("{k:?}"));
+        assert_eq!(keys, vec![Key::Plan(1), Key::Plan(2)]);
+    }
+
+    #[test]
+    fn repeat_builds_the_next_copy_at_the_offset() {
+        let p = BlockPos::new;
+        let stone = state("stone", &[]);
+        let mut blocks = floor(63);
+        blocks.push((p(0, 64, 0), stone));
+        let (_partial, world) = world_with(&blocks);
+        let rules = Rules { repeat: options::Repeat { step: p(0, 0, 2), count: 2 }, ..Rules::default() };
+        let b = Build::with_rules("t".into(), "repeat test".into(), vec![(p(0, 64, 0), stone)], rules);
+        let me = Vec3::new(0.5, 64., 3.5);
+        let next = || b.next(&world, me, "bot", &[], &HashMap::new(), true, true);
+        // The first copy already stands: a last check, then the second copy.
+        assert!(matches!(next(), Task::Wait));
+        assert!(matches!(next(), Task::Wait));
+        assert!(matches!(next(), Task::Place(Key::Plan(0), pos, ..) if pos == p(0, 64, 2)), "second copy");
+        assert!(b.report()[0].starts_with("t (copy 2)"));
+        world.chunks.set_block_state(p(0, 64, 2), stone);
+        b.complete(&[(Key::Plan(0), Work::Placed)]);
+        let finish = || b.next(&world, me, "bot", &[], &HashMap::new(), true, true);
+        let tasks: Vec<Task> = (0..4).map(|_| finish()).collect();
+        assert!(tasks.iter().any(|t| matches!(t, Task::Done)), "only two copies: {tasks:?}");
+    }
+
+    #[test]
+    fn substitutes_come_from_the_inventory() {
+        let p = BlockPos::new;
+        let (stone, andesite) = (state("stone", &[]), state("andesite", &[]));
+        let (_partial, world) = world_with(&floor(63));
+        let mut rules = Rules::default();
+        rules.substitutes.insert(BlockKind::Stone, vec![BlockKind::Cobblestone, BlockKind::Andesite]);
+        let b = Build::with_rules("t".into(), "substitute test".into(), vec![(p(0, 64, 0), stone)], rules);
+        let inventory = HashMap::from([(ItemKind::Andesite, 10)]);
+        let task = b.next(&world, Vec3::new(0.5, 64., 2.5), "bot", &[], &inventory, false, true);
+        assert!(matches!(task, Task::Place(_, _, t, ItemKind::Andesite) if t == andesite), "{task:?}");
+        world.chunks.set_block_state(p(0, 64, 0), andesite);
+        assert!(b.matches_now(Key::Plan(0), &world));
+    }
+
+    #[test]
+    fn replace_only_touches_what_held_the_old_block() {
+        let p = BlockPos::new;
+        let (glass, dirt) = (state("glass", &[]), state("dirt", &[]));
+        let mut blocks = floor(63);
+        blocks.extend([(p(0, 64, 0), dirt), (p(1, 64, 0), state("stone", &[]))]);
+        let (_partial, world) = world_with(&blocks);
+        let plan = vec![(p(0, 64, 0), glass), (p(1, 64, 0), glass), (p(2, 64, 0), glass)];
+        let b = Build::replacing("replace".into(), "replace test".into(), plan, HashSet::from([BlockKind::Dirt]));
+        b.scan(&mut b.inner.lock(), &world);
+        {
+            let inner = b.inner.lock();
+            let candidates = &inner.scan.as_ref().unwrap().candidates;
+            assert_eq!(candidates.len(), 1);
+            assert!(matches!(candidates[0].kind, Kind::Mine { refill: Some((t, ItemKind::Glass)) } if t == glass), "dug and put straight back");
+        }
+        // Dug out: the spot is still remembered as one to fill.
+        world.chunks.set_block_state(p(0, 64, 0), BlockState::AIR);
+        b.scan(&mut b.inner.lock(), &world);
+        assert_eq!(listed(&b), vec![Key::Plan(0)]);
     }
 
     #[test]

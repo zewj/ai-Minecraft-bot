@@ -160,6 +160,53 @@ pub fn plan(pattern: Pattern, origin: BlockPos, dir: Dir, layout: Layout) -> Vec
     steps
 }
 
+/// One column of a `tunnel` slice: the blocks to clear (top down), dug while standing in
+/// `stand`, and the floor block under the column.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TunnelStep {
+    pub stand: BlockPos,
+    pub cells: Vec<BlockPos>,
+    pub floor: BlockPos,
+}
+
+/// Sideways offsets of a tunnel `width` wide, centre first then outward. Like Baritone's
+/// `tunnel h w d`, an even width puts its extra column on the +x or +z side.
+pub fn tunnel_laterals(width: i32) -> Vec<i32> {
+    let half = (width.max(1) - 1) / 2;
+    let extra = (width.max(1) - 1) % 2;
+    let mut out: Vec<i32> = (-half..=half + extra).collect();
+    out.sort_by_key(|l| (l.abs(), *l));
+    out
+}
+
+/// The sideways unit step for a tunnel heading `dir`: +x for north and south, +z otherwise.
+fn tunnel_across(dir: Dir) -> Dir {
+    if dir.0 == 0 { (1, 0) } else { (0, 1) }
+}
+
+/// Slice `n` of a tunnel dug from `origin` (the bot's feet, slice 0) toward `dir`: one step
+/// per column, centre column first. Each column is dug from the column behind it, or for
+/// slice 0 from the neighbouring column nearer the centre; slice 0's centre column is where
+/// the bot stands, so only the blocks over its head are in it.
+pub fn tunnel_slice(origin: BlockPos, dir: Dir, n: i32, width: i32, height: i32) -> Vec<TunnelStep> {
+    let across = tunnel_across(dir);
+    let at = |forward: i32, side: i32| offset(offset(origin, dir, forward), across, side);
+    let mut steps = Vec::new();
+    for l in tunnel_laterals(width) {
+        let base = at(n, l);
+        let (stand, low) = match (n, l) {
+            (0, 0) => (origin, 2),
+            (0, _) => (at(0, l - l.signum()), 0),
+            _ => (at(n - 1, l), 0),
+        };
+        let cells: Vec<BlockPos> = (low..height.max(2)).rev().map(|y| base.up(y)).collect();
+        if !cells.is_empty() {
+            steps.push(TunnelStep { stand, cells, floor: base.down(1) });
+        }
+    }
+    steps
+}
+
 /// One step of a staircase: where the feet go next, and the blocks to clear first (top down,
 /// so falling gravel lands in blocks still to be dug).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -415,5 +462,39 @@ mod tests {
         assert!(light_within(BlockPos::new(0, 0, 0), 7, |p| p == torch));
         assert!(!light_within(BlockPos::new(0, 0, 0), 6, |p| p == torch));
         assert!(!light_within(BlockPos::new(0, -2, 0), 7, |p| p == torch));
+    }
+
+    #[test]
+    fn tunnel_columns_centre_out() {
+        assert_eq!(tunnel_laterals(1), vec![0]);
+        assert_eq!(tunnel_laterals(2), vec![0, 1]);
+        assert_eq!(tunnel_laterals(3), vec![0, -1, 1]);
+        assert_eq!(tunnel_laterals(4), vec![0, -1, 1, 2]);
+    }
+
+    #[test]
+    fn tunnel_block_order() {
+        let o = BlockPos::new(0, 64, 0);
+        // The default 1x2 tunnel heading east: dig x+1 from the bot's own block, top first.
+        let s = tunnel_slice(o, EAST, 1, 1, 2);
+        assert_eq!(s, vec![TunnelStep { stand: o, cells: vec![BlockPos::new(1, 65, 0), BlockPos::new(1, 64, 0)], floor: BlockPos::new(1, 63, 0) }]);
+        // Slice 0 of a 3 high, 3 wide tunnel heading south (sideways is x): over the bot's
+        // head first, then the side columns dug from the centre.
+        let s = tunnel_slice(o, SOUTH, 0, 3, 3);
+        assert_eq!(s.len(), 3);
+        assert_eq!(s[0].cells, vec![BlockPos::new(0, 66, 0)]);
+        assert_eq!(s[1].stand, o);
+        assert_eq!(s[1].cells, vec![BlockPos::new(-1, 66, 0), BlockPos::new(-1, 65, 0), BlockPos::new(-1, 64, 0)]);
+        assert_eq!(s[2].cells[2], BlockPos::new(1, 64, 0));
+        // A 2 high slice 0 has nothing over the bot's head; 5 wide reaches the outer columns
+        // from the inner ones.
+        let s = tunnel_slice(o, NORTH, 0, 5, 2);
+        assert_eq!(s.len(), 4);
+        assert_eq!(s[2].stand, BlockPos::new(-1, 64, 0));
+        assert_eq!(s[2].cells[1], BlockPos::new(-2, 64, 0));
+        // Further slices stand in the slice behind, same column.
+        let s = tunnel_slice(o, NORTH, 3, 3, 2);
+        assert_eq!(s[1].stand, BlockPos::new(-1, 64, -2));
+        assert_eq!(s[1].cells, vec![BlockPos::new(-1, 65, -3), BlockPos::new(-1, 64, -3)]);
     }
 }

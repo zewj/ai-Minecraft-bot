@@ -1,8 +1,9 @@
 //! `mine <blocks> [count]` (and `chop`): find blocks, dig to them, mine them, pick up the
 //! drops, then the rest of the vein. Bots that got the same order share one count and never
-//! go for the same block.
+//! go for the same block. Blocks in loaded chunks come first, then remembered ones (see
+//! [`crate::memory`]); with neither, the bot explores outward chunk by chunk.
 //!
-//! - [`tunnel`]: branch and strip mines, staircases
+//! - [`tunnel`]: branch and strip mines, staircases, `tunnel`
 //! - [`pattern`]: the geometry behind them (tunnel layouts, stair steps, veins)
 
 mod pattern;
@@ -13,25 +14,35 @@ use std::{
     str::FromStr,
     sync::atomic::{AtomicI64, Ordering::SeqCst},
     sync::Arc,
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use azalea::{
-    BlockPos,
+    BlockPos, Vec3,
     block::BlockState,
     block::BlockStates,
+    ecs::prelude::With,
+    entity::{
+        Position,
+        metadata::{Item, ItemItem},
+    },
     physics::collision::BlockWithShape,
     prelude::*,
-    registry::{builtin::BlockKind, tags::blocks::LOGS, tags::items::PICKAXES},
+    registry::{
+        builtin::{BlockKind, ItemKind},
+        tags::blocks::LOGS,
+        tags::items::PICKAXES,
+    },
 };
 pub use pattern::{Pattern, dir_name, parse_dir};
 use pattern::{eta, family};
-pub use tunnel::{branch, facing, stairs};
+pub use tunnel::{branch, facing, parse_tunnel_size, stairs, tunnel};
 
 use crate::{
     combat,
     commands::ReplyTo,
     config, gamemode,
+    memory::{self, Spiral},
     nav::{self, Opts, Outcome, Target},
     outbox::say,
     state::{State, SwarmState},
@@ -92,6 +103,61 @@ impl Targets {
         }
         Ok(Targets { label: spec.to_ascii_lowercase(), kinds })
     }
+
+    pub fn kinds(&self) -> &HashSet<BlockKind> {
+        &self.kinds
+    }
+}
+
+/// The items blocks of `kinds` drop: the block itself where it has an item, and what ores and
+/// a few others give instead. Used to pick up drops lying around (Baritone matches drops by
+/// the loot table the same way).
+fn drop_items(kinds: &HashSet<BlockKind>) -> HashSet<ItemKind> {
+    let mut out = HashSet::new();
+    for kind in kinds {
+        let id = kind.to_str().trim_start_matches("minecraft:");
+        if let Ok(item) = ItemKind::from_str(id) {
+            out.insert(item);
+        }
+        let other = match id {
+            "nether_gold_ore" => ItemKind::GoldNugget,
+            "nether_quartz_ore" => ItemKind::Quartz,
+            "stone" => ItemKind::Cobblestone,
+            "deepslate" => ItemKind::CobbledDeepslate,
+            "gravel" => ItemKind::Flint,
+            "grass_block" | "podzol" | "mycelium" | "dirt_path" | "farmland" => ItemKind::Dirt,
+            "glowstone" => ItemKind::GlowstoneDust,
+            "clay" => ItemKind::ClayBall,
+            "snow" | "snow_block" => ItemKind::Snowball,
+            "melon" => ItemKind::MelonSlice,
+            _ if id.ends_with("coal_ore") => ItemKind::Coal,
+            _ if id.ends_with("iron_ore") => ItemKind::RawIron,
+            _ if id.ends_with("copper_ore") => ItemKind::RawCopper,
+            _ if id.ends_with("gold_ore") => ItemKind::RawGold,
+            _ if id.ends_with("redstone_ore") => ItemKind::Redstone,
+            _ if id.ends_with("lapis_ore") => ItemKind::LapisLazuli,
+            _ if id.ends_with("diamond_ore") => ItemKind::Diamond,
+            _ if id.ends_with("emerald_ore") => ItemKind::Emerald,
+            _ => continue,
+        };
+        out.insert(other);
+    }
+    out
+}
+
+/// Whether the `[mining]` height limits allow mining at `y`.
+fn height_ok(y: i32) -> bool {
+    let m = &config::get().mining;
+    (m.min_y..=m.max_y).contains(&y)
+}
+
+/// The nearest dropped item within 16 blocks that `wanted` takes, leaving out spots in `skip`.
+fn dropped_item(bot: &Client, wanted: &HashSet<ItemKind>, skip: &HashSet<BlockPos>) -> Option<Vec3> {
+    let me = bot.position().ok()?;
+    let item = crate::entities::nearest::<(&Position, &ItemItem), With<Item>>(bot, |(p, item): (&Position, &ItemItem)| {
+        p.distance_to(me) < 16. && wanted.contains(&item.0.kind()) && !skip.contains(&BlockPos::from(**p))
+    })?;
+    item.position().ok()
 }
 
 /// How many blocks are still wanted, shared by every bot on the order. Unlimited when `None`.
@@ -171,10 +237,17 @@ pub async fn run(bot: Client, state: State, job: u64, targets: Arc<Targets>, quo
     let swarm = bot.resource::<SwarmState>();
     let mut skip = HashSet::new();
     let mut kinds = targets.kinds.clone();
-    let mut explored = 0;
     let mut chunk_waits = 0;
     let mut finished_msg = None;
     let mut tried_tool = false;
+    // Remembered blocks already walked to; still-there ones are found in the loaded chunks.
+    let mut visited: HashSet<BlockPos> = HashSet::new();
+    let drops = drop_items(&targets.kinds);
+    let mut skip_items: HashSet<BlockPos> = HashSet::new();
+    let mut spiral: Option<Spiral> = None;
+    let mut explore_stuck = 0;
+    let start = bot.position().map(BlockPos::from).unwrap_or_default();
+    memory::track(&bot, &targets.kinds);
     // Chopping with bare hands is slow: craft an axe first if the logs or chests allow one.
     if !gamemode::creative(&bot) && !kinds.is_empty() && kinds.iter().all(|k| LOGS.contains(k)) {
         crate::craft::ensure_tool(&bot, &state, crate::craft::ToolKind::Axe, &keep_going).await;
@@ -240,6 +313,21 @@ pub async fn run(bot: Client, state: State, job: u64, targets: Arc<Targets>, quo
             break true;
         }
 
+        // Drops of what's being mined lying around (from a full inventory earlier, or blocks
+        // broken by something else), like Baritone's mineScanDroppedItems.
+        if !creative
+            && config::get().mining.scan_dropped_items
+            && let Some(item) = dropped_item(&bot, &drops, &skip_items)
+        {
+            *state.activity.lock() = format!("picking up dropped {} {}", targets.label, quota.progress());
+            let quick = Opts { timeout: Duration::from_secs(8), ..Opts::walk(8) };
+            nav::go(&bot, &state, Target::Near(item, 0.8), quick, &keep_going).await;
+            bot.wait_ticks(3).await;
+            // One try each: an item that can't be reached (or picked up) isn't chased again.
+            skip_items.insert(BlockPos::from(item));
+            continue;
+        }
+
         let Ok(next) = next_block(&bot, &swarm, &kinds, &skip) else { break false };
         let Some(block) = next else {
             // Chunks still arriving (just joined, or just walked somewhere new): wait for them
@@ -251,22 +339,55 @@ pub async fn run(bot: Client, state: State, job: u64, targets: Arc<Targets>, quo
                 continue;
             }
             chunk_waits = 0;
-            // Nothing loaded nearby: wander out in a straight line to load new chunks, like
-            // Baritone's mine does, a few times before giving up.
-            if explored >= 6 {
+            // Remembered from chunks seen earlier (not in legit mode: that would be seeing
+            // through walls).
+            if !config::get().mining.legit_mine
+                && let Some(far) = remembered(&bot, &swarm, &kinds, &skip, &visited)
+            {
+                *state.activity.lock() = format!("heading for {} remembered at {} {} {}", targets.label, far.x, far.y, far.z);
+                let before = bot.position().map(|p| far.center().distance_to(p)).unwrap_or(f64::MAX);
+                let outcome = nav::go(&bot, &state, Target::Near(far.center(), 24.), Opts::job(120), &keep_going).await;
+                let after = bot.position().map(|p| far.center().distance_to(p)).unwrap_or(f64::MAX);
+                match outcome {
+                    Outcome::Arrived => {
+                        visited.insert(far);
+                        // Check it on arrival: gone (or changed) means forget it.
+                        let still = bot.world().ok().and_then(|w| w.read().get_block_state(far)).map(|s| kinds.contains(&BlockKind::from(s)));
+                        if still == Some(false) {
+                            memory::forget(&bot, far);
+                        }
+                    }
+                    Outcome::TimedOut if after < before - 8. => {}
+                    Outcome::Interrupted => {}
+                    _ if keep_going() => {
+                        skip.insert(far);
+                    }
+                    _ => {}
+                }
+                continue;
+            }
+            // Nothing known anywhere: explore outward from where the order started, chunk by
+            // chunk, skipping chunks already seen (Baritone's exploreForBlocks).
+            if !config::get().mining.explore_for_blocks {
                 finished_msg = Some(format!("I can't find any more {} around here ({}).", targets.label, quota.progress()));
                 break true;
             }
-            explored += 1;
-            if let Ok(pos) = bot.position() {
-                let angle = (explored as f64) * 2.4 + (bot.username().len() as f64);
-                let (x, z) = (pos.x + angle.cos() * 64., pos.z + angle.sin() * 64.);
-                *state.activity.lock() = format!("looking for {} {}", targets.label, quota.progress());
-                nav::go(&bot, &state, Target::XZ(x as i32, z as i32), Opts::job(60), &keep_going).await;
+            *state.activity.lock() = format!("looking for {} {}", targets.label, quota.progress());
+            let spiral = spiral.get_or_insert_with(|| Spiral::around_block(start.x, start.z));
+            match memory::explore_step(&bot, &state, spiral, &keep_going).await {
+                Some(Outcome::Stuck) => {
+                    explore_stuck += 1;
+                    if explore_stuck >= 8 {
+                        finished_msg = Some(format!("I can't find any more {} around here ({}).", targets.label, quota.progress()));
+                        break true;
+                    }
+                }
+                Some(_) => explore_stuck = 0,
+                None => bot.wait_ticks(20).await,
             }
             continue;
         };
-        explored = 0;
+        explore_stuck = 0;
         let kind = bot.world().ok().and_then(|w| w.read().get_block_state(block)).map(BlockKind::from);
         let mined = mine_one(&bot, &state, block, creative, &keep_going).await;
         swarm.claimed.lock().remove(&block);
@@ -281,8 +402,9 @@ pub async fn run(bot: Client, state: State, job: u64, targets: Arc<Targets>, quo
         // The rest of the vein (or tree) before looking further afield.
         let solo = swarm.solo();
         let vein = vein_around(&bot, block, kind, |p, k| {
-            kinds.contains(&k) && !skip.contains(&p) && (solo || !swarm.claimed.lock().contains(&p))
+            kinds.contains(&k) && height_ok(p.y) && !skip.contains(&p) && (solo || !swarm.claimed.lock().contains(&p))
         });
+        let legit = config::get().mining.legit_mine;
         for b in vein {
             if quota.done() || !keep_going() {
                 break;
@@ -290,7 +412,12 @@ pub async fn run(bot: Client, state: State, job: u64, targets: Arc<Targets>, quo
             if !solo && !swarm.claimed.lock().insert(b) {
                 continue;
             }
-            let still = bot.world().is_ok_and(|w| w.read().get_block_state(b).is_some_and(|s| kinds.contains(&BlockKind::from(s))));
+            let still = bot.world().is_ok_and(|w| {
+                let w = w.read();
+                // In legit mode a block deeper in the vein only counts once digging has opened it up.
+                w.get_block_state(b).is_some_and(|s| kinds.contains(&BlockKind::from(s)))
+                    && (!legit || memory::exposed(b, |p| w.get_block_state(p)))
+            });
             let ok = still && mine_one(&bot, &state, b, creative, &keep_going).await;
             if !solo {
                 swarm.claimed.lock().remove(&b);
@@ -310,6 +437,7 @@ pub async fn run(bot: Client, state: State, job: u64, targets: Arc<Targets>, quo
             None => say(&state, msg),
         }
     }
+    memory::untrack(&targets.kinds);
     state.end_job(job, online);
 }
 
@@ -382,31 +510,45 @@ async fn mine_one(bot: &Client, state: &State, block: BlockPos, creative: bool, 
 }
 
 /// Nearest wanted block within 64 blocks that no other bot is mining, claimed for this bot.
+/// Blocks outside the `[mining]` height limits, and in legit mode blocks the bot couldn't see,
+/// don't count.
 fn next_block(bot: &Client, swarm: &SwarmState, kinds: &HashSet<BlockKind>, skip: &HashSet<BlockPos>) -> eyre::Result<Option<BlockPos>> {
     let pos = bot.position()?;
     let here = BlockPos::from(pos);
     let world = bot.world()?;
     let world = world.read();
     let states = BlockStates::from(kinds);
-    // A lone bot has nobody to share with: skip the claims.
-    if swarm.solo() {
-        return Ok(world
+    let legit = config::get().mining.legit_mine;
+    let usable = |b: &BlockPos| height_ok(b.y) && !skip.contains(b) && (!legit || memory::exposed(*b, |p| world.get_block_state(p)));
+    // find_blocks walks outward by x+y+z distance; 110 covers every block within 64 in a
+    // straight line. Of the first few found, the nearest in a straight line wins.
+    let nearby = || {
+        world
             .find_blocks(pos, &states)
             .take_while(|b| (b.x - here.x).abs() + (b.y - here.y).abs() + (b.z - here.z).abs() <= 110)
             .filter(|b| b.center().distance_to(pos) < 64.)
-            .find(|b| !skip.contains(b)));
+    };
+    let nearest = |found: Vec<BlockPos>| found.into_iter().min_by(|a, b| a.center().distance_to(pos).total_cmp(&b.center().distance_to(pos)));
+    // A lone bot has nobody to share with: skip the claims.
+    if swarm.solo() {
+        return Ok(nearest(nearby().filter(|b| usable(b)).take(16).collect()));
     }
     let mut claimed = swarm.claimed.lock();
-    // find_blocks walks outward by x+y+z distance; 110 covers every block within 64 in a straight line.
-    let found = world
-        .find_blocks(pos, &states)
-        .take_while(|b| (b.x - here.x).abs() + (b.y - here.y).abs() + (b.z - here.z).abs() <= 110)
-        .filter(|b| b.center().distance_to(pos) < 64.)
-        .find(|b| !claimed.contains(b) && !skip.contains(b));
+    let found = nearest(nearby().filter(|b| !claimed.contains(b) && usable(b)).take(16).collect());
     if let Some(b) = found {
         claimed.insert(b);
     }
     Ok(found)
+}
+
+/// The nearest remembered block of `kinds` that isn't skipped, already visited or another
+/// bot's.
+fn remembered(bot: &Client, swarm: &SwarmState, kinds: &HashSet<BlockKind>, skip: &HashSet<BlockPos>, visited: &HashSet<BlockPos>) -> Option<BlockPos> {
+    let here = BlockPos::from(bot.position().ok()?);
+    let solo = swarm.solo();
+    memory::nearest_known(bot, kinds, here, 32 + skip.len().min(256))
+        .into_iter()
+        .find(|b| height_ok(b.y) && !skip.contains(b) && !visited.contains(b) && (solo || !swarm.claimed.lock().contains(b)))
 }
 
 #[cfg(test)]
@@ -440,5 +582,23 @@ mod tests {
         q.remaining.as_ref().unwrap().fetch_sub(2, SeqCst);
         assert!(q.done());
         assert_eq!(q.progress(), "2/2");
+    }
+
+    #[test]
+    fn drops_of_mined_blocks() {
+        let d = drop_items(Targets::parse("diamonds,stone,oak_log,nether_gold_ore").unwrap().kinds());
+        assert!(d.contains(&ItemKind::Diamond));
+        assert!(d.contains(&ItemKind::DiamondOre));
+        assert!(d.contains(&ItemKind::Cobblestone));
+        assert!(d.contains(&ItemKind::CobbledDeepslate));
+        assert!(d.contains(&ItemKind::OakLog));
+        assert!(d.contains(&ItemKind::GoldNugget));
+        assert!(!d.contains(&ItemKind::RawGold));
+    }
+
+    #[test]
+    fn default_height_limits_allow_everything() {
+        assert!(height_ok(-64) && height_ok(320));
+        assert!(!height_ok(-65));
     }
 }

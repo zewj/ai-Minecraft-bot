@@ -1,11 +1,12 @@
-//! `mine here branch|strip` and `mine stairs`: 1x2 tunnels and staircases dug block by block,
-//! taking ores off the walls, lighting the way and keeping lava, water and drops out.
+//! `mine here branch|strip`, `mine stairs` and `tunnel`: tunnels and staircases dug block by
+//! block, taking ores off the walls (not in `tunnel`), lighting the way and keeping lava,
+//! water and drops out.
 //!
 //! Movement is one block at a time with [`nav::go`] to a known spot inside the tunnel, so no
 //! long path searches; the digging itself is done here, where it can be checked first.
 
 use std::{
-    collections::HashSet,
+    collections::{HashSet, VecDeque},
     sync::atomic::Ordering::SeqCst,
     time::Instant,
 };
@@ -20,7 +21,7 @@ use azalea::{
 
 use super::{
     FULL_MSG, Targets, eta_note, inventory_full, mine_one, needed_tier,
-    pattern::{Dir, Layout, Pattern, dir_name, falls, family, light_within, plan, right, snap_yaw, stair_step},
+    pattern::{Dir, Layout, Pattern, TunnelStep, dir_name, falls, family, light_within, plan, right, snap_yaw, stair_step, tunnel_slice},
     pickaxe_tier, vein_around,
 };
 use crate::{
@@ -519,4 +520,147 @@ pub async fn stairs(bot: Client, state: State, job: u64, target_y: i32, reply: O
         }
     };
     finish(&bot, &state, job, online, msg, &reply);
+}
+
+/// `tunnel [height width depth]` arguments, checked like Baritone's (at least 2 high, 1 wide,
+/// 1 deep), and no higher than the bot can reach from the column behind: `None` for the
+/// plain 1x2 tunnel that goes on until stopped.
+pub fn parse_tunnel_size(args: &[&str]) -> Result<Option<(u32, u32, u32)>, String> {
+    match args {
+        [] => Ok(None),
+        [h, w, d] => {
+            let num = |s: &str| s.parse::<u32>().map_err(|_| format!("'{s}' isn't a number"));
+            let (h, w, d) = (num(h)?, num(w)?, num(d)?);
+            if !(2..=6).contains(&h) {
+                return Err("the height must be 2 to 6".into());
+            }
+            if !(1..=32).contains(&w) {
+                return Err("the width must be 1 to 32".into());
+            }
+            if !(1..=10_000).contains(&d) {
+                return Err("the depth must be 1 to 10000".into());
+            }
+            Ok(Some((h, w, d)))
+        }
+        _ => Err("tunnel [height width depth], e.g. tunnel 3 3 20".into()),
+    }
+}
+
+/// Dig a straight tunnel the way the bot faces (Baritone's `tunnel`): 1 wide and 2 high until
+/// stopped, or `size` (height, width, depth) from the bot's own column like Baritone's sized
+/// tunnel. Lava and water are plugged, gravel dug until it stops falling, holes in the floor
+/// filled and torches placed every `mining.torch_every` blocks.
+pub async fn tunnel(bot: Client, state: State, job: u64, size: Option<(u32, u32, u32)>, reply: Option<ReplyTo>) {
+    let keep_going = || state.current(job);
+    let Ok(origin) = bot.position().map(BlockPos::from) else {
+        state.end_job(job, false);
+        return;
+    };
+    let dir = facing(&bot);
+    let (height, width) = size.map_or((2, 1), |(h, w, _)| (h as i32, w as i32));
+    let depth = size.map(|(_, _, d)| d as i32);
+    let every = config::get().mining.torch_every;
+    let what = match size {
+        Some((h, w, d)) => format!("{h}x{w}x{d} tunnel"),
+        None => "tunnel".to_string(),
+    };
+    let started = Instant::now();
+    // The sized tunnel clears the bot's own column too (Baritone clears from its feet); the
+    // plain one starts with the block ahead.
+    let mut n = if size.is_some() { 0 } else { 1 };
+    let mut queue: VecDeque<TunnelStep> = tunnel_slice(origin, dir, n, width, height).into();
+    let mut blocked: HashSet<BlockPos> = HashSet::new();
+    let (mut dug, mut skipped, mut misses, mut since_torch) = (0u32, 0u32, 0u32, 0i32);
+    let (online, msg) = loop {
+        while state.fleeing.load(SeqCst) {
+            bot.wait_ticks(10).await;
+        }
+        if state.job.load(SeqCst) != job {
+            break (true, None);
+        }
+        let Ok(pos) = bot.position() else { break (false, None) };
+        let Some(step) = queue.front().cloned() else {
+            // A slice done: light it, then on to the next.
+            since_torch += 1;
+            if every > 0 && since_torch >= every && light(&bot, super::pattern::offset(origin, dir, n), every).await {
+                since_torch = 0;
+            }
+            n += 1;
+            if depth.is_some_and(|d| n > d) {
+                let skips = if skipped > 0 { format!(" ({skipped} spots left alone for lava, water or bedrock)") } else { String::new() };
+                break (true, Some(format!("Done digging the {what} heading {}: {dug} blocks dug{skips}.", dir_name(dir))));
+            }
+            queue = tunnel_slice(origin, dir, n, width, height).into();
+            continue;
+        };
+        if let Err(e) = upkeep(&bot, &state, &keep_going).await {
+            break (true, Some(e));
+        }
+        if !keep_going() {
+            continue;
+        }
+        *state.activity.lock() = match depth {
+            Some(d) => format!("{what} heading {}, {n}/{d}{}", dir_name(dir), eta_note(&state, n as u32, d as u32, started)),
+            None => format!("{what} heading {}, {n} blocks", dir_name(dir)),
+        };
+        // Behind a spot that was too dangerous: nothing past it can be reached.
+        if blocked.contains(&step.stand) {
+            blocked.extend(step.cells.iter().copied());
+            queue.pop_front();
+            continue;
+        }
+        let floor = solid(&bot, step.floor);
+        if floor && step.cells.iter().all(|&c| state_at(&bot, c).is_some_and(open)) {
+            queue.pop_front();
+            continue;
+        }
+        let walk = if pos.distance_to(step.stand.center()) > 8. { Opts::walk(120) } else { tunnel_walk(20) };
+        if BlockPos::from(pos) != step.stand && nav::go(&bot, &state, Target::Block(step.stand), walk, &keep_going).await != Outcome::Arrived {
+            if !keep_going() {
+                continue;
+            }
+            misses += 1;
+            if misses >= 3 {
+                let s = step.stand;
+                break (true, Some(format!("I can't get back into the tunnel at {} {} {}.", s.x, s.y, s.z)));
+            }
+            continue;
+        }
+        misses = 0;
+        let ok = match dig_safely(&bot, &step.cells, &[step.stand, step.stand.up(1)], &keep_going).await {
+            Dug::Interrupted => continue,
+            // Keep the floor level: a hole gets filled, or the tunnel can't go on there.
+            Dug::Open => floor || fill(&bot, &[step.floor]).await,
+            Dug::Unsafe | Dug::Failed => false,
+        };
+        queue.pop_front();
+        if !ok {
+            let c = step.cells[step.cells.len() - 1];
+            if depth.is_none() {
+                let (x, y, z) = (c.x, c.y, c.z);
+                break (true, Some(format!("Stopped the tunnel at {x} {y} {z}: lava, water, gravel overhead, bedrock or a hole I couldn't fill ({dug} blocks dug).")));
+            }
+            tracing::info!(bot = %bot.username(), x = c.x, y = c.y, z = c.z, "tunnel blocked");
+            blocked.extend(step.cells.iter().copied());
+            skipped += 1;
+            continue;
+        }
+        dug += step.cells.len() as u32;
+    };
+    finish(&bot, &state, job, online, msg, &reply);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tunnel_sizes_parse() {
+        assert_eq!(parse_tunnel_size(&[]), Ok(None));
+        assert_eq!(parse_tunnel_size(&["3", "2", "10"]), Ok(Some((3, 2, 10))));
+        assert!(parse_tunnel_size(&["1", "1", "10"]).is_err());
+        assert!(parse_tunnel_size(&["2", "0", "10"]).is_err());
+        assert!(parse_tunnel_size(&["2", "1"]).is_err());
+        assert!(parse_tunnel_size(&["2", "x", "3"]).is_err());
+    }
 }

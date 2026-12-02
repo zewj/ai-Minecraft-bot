@@ -20,7 +20,7 @@
 use std::ops::RangeInclusive;
 
 use azalea::{
-    BlockPos, Vec3, WalkDirection,
+    BlockPos, SprintDirection, Vec3, WalkDirection,
     app::{App, Plugin},
     block::BlockState,
     client_inventory::{ContainerClickEvent, LastSentSelectedHotbarSlot, SetSelectedHotbarSlotEvent},
@@ -39,7 +39,7 @@ use azalea::{
     packet::game::SendGamePacketEvent,
     pathfinder::{
         astar::{Edge, Movement},
-        costs::{JUMP_ONE_BLOCK_COST, JUMP_PENALTY},
+        costs::{JUMP_ONE_BLOCK_COST, SPRINT_ONE_BLOCK_COST, WALK_ONE_BLOCK_COST},
         custom_state::CustomPathfinderState,
         moves::{ExecuteCtx, IsReachedCtx, MoveData, MovesCtx},
         player_pos_to_block_pos,
@@ -59,6 +59,8 @@ use azalea::{
 };
 use azalea_inventory::{Menu, Player, operations::PickupClick};
 
+use super::search::SearchSettings;
+
 /// Blocks the bots may use as scaffolding, and the block each one places.
 const THROWAWAY: [(ItemKind, BlockKind); 12] = [
     (ItemKind::Dirt, BlockKind::Dirt),
@@ -75,9 +77,6 @@ const THROWAWAY: [(ItemKind, BlockKind); 12] = [
     (ItemKind::Basalt, BlockKind::Basalt),
 ];
 
-/// Baritone's default `placeBlockCost`: the extra ticks a placement is worth, so walking and
-/// parkour win whenever they're possible.
-const PLACE_BLOCK_COST: f32 = 20.;
 /// Baritone's `SNEAK_ONE_BLOCK_COST`.
 const SNEAK_ONE_BLOCK_COST: f32 = 20. / 1.3;
 /// Most placements one path may rely on in a row, whatever the bot carries. Also bounds the
@@ -89,15 +88,18 @@ const INVENTORY_SLOTS: RangeInclusive<usize> =
     *Player::INVENTORY_WITHOUT_HOTBAR_SLOTS.start()..=*Player::HOTBAR_SLOTS.end();
 const HOTBAR_START: usize = *Player::HOTBAR_SLOTS.start();
 
-/// What the planner knows about the bot's scaffolding, kept in the custom pathfinder state.
+/// What the planner knows about the bot's inventory, kept in the custom pathfinder state.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Scaffolding {
+pub(super) struct Scaffolding {
     /// Throwaway blocks in the inventory; 0 while building is disabled.
-    blocks: u32,
+    pub blocks: u32,
+    /// A water bucket to land long falls in (fall.rs).
+    pub water_bucket: bool,
 }
 
 /// Keeps the pathfinder told how many throwaway blocks each bot carries, which the pillar and
-/// bridge moves need. The bot's `CustomPathfinderState` component belongs to this plugin.
+/// bridge moves need, and whether it has a water bucket. The bot's `CustomPathfinderState`
+/// component belongs to this plugin and search.rs.
 pub struct PlaceMovesPlugin;
 
 impl Plugin for PlaceMovesPlugin {
@@ -108,7 +110,7 @@ impl Plugin for PlaceMovesPlugin {
 
 /// Marks bots that must not pillar or bridge even on trips that allow mining.
 #[derive(Component)]
-struct BuildingDisabled;
+pub(super) struct BuildingDisabled;
 
 /// Allow or forbid pillaring and bridging for this bot (allowed by default). Either way they're
 /// only used on trips that allow mining. Takes effect immediately, so it can be called right
@@ -130,7 +132,7 @@ pub fn allow_building(bot: &Client, allow: bool) {
     }
 }
 
-fn update_scaffolding_state(
+pub(super) fn update_scaffolding_state(
     query: Query<(Entity, &Inventory, Option<&CustomPathfinderState>, Has<BuildingDisabled>), With<LocalEntity>>,
     mut commands: Commands,
 ) {
@@ -142,19 +144,20 @@ fn update_scaffolding_state(
 }
 
 fn scaffolding(inventory: &Inventory, disabled: bool) -> Scaffolding {
-    Scaffolding { blocks: if disabled { 0 } else { count_throwaway(&inventory.inventory_menu) } }
+    let menu = &inventory.inventory_menu;
+    Scaffolding {
+        blocks: if disabled { 0 } else { count_throwaway(menu) },
+        water_bucket: INVENTORY_SLOTS.filter_map(|i| menu.slot(i)).any(|item| item.kind() == ItemKind::WaterBucket),
+    }
 }
 
-/// A new pathfinder state holding `wanted`, unless the current one already does.
+/// A new pathfinder state holding `wanted` (and the current search settings), unless the
+/// current one already does.
 fn changed_state(current: Option<&CustomPathfinderState>, wanted: Scaffolding) -> Option<CustomPathfinderState> {
     if current.and_then(|s| s.0.read().get::<Scaffolding>().copied()) == Some(wanted) {
         return None;
     }
-    // A fresh state rather than an edit: a path search still running keeps the state it
-    // started with, and Azalea panics if a finished search can't replay its own edges.
-    let state = CustomPathfinderState::default();
-    state.0.write().insert(wanted);
-    Some(state)
+    Some(super::search::state_with(current, wanted))
 }
 
 fn count_throwaway(menu: &Menu) -> u32 {
@@ -179,9 +182,9 @@ fn is_replaceable(state: BlockState) -> bool {
 
 // --- Planning ---
 
-/// Pillar and bridge moves from this node, if the bot can build on this trip.
-pub fn place_moves(ctx: &mut MovesCtx, pos: RelBlockPos) {
-    let Some(&Scaffolding { blocks }) = ctx.custom_state.get::<Scaffolding>() else { return };
+/// Pillar, bridge and parkour-place moves from this node, if the bot can build on this trip.
+pub fn place_moves(ctx: &mut MovesCtx, pos: RelBlockPos, settings: &SearchSettings) {
+    let Some(&Scaffolding { blocks, .. }) = ctx.custom_state.get::<Scaffolding>() else { return };
     if blocks == 0 {
         return;
     }
@@ -195,11 +198,14 @@ pub fn place_moves(ctx: &mut MovesCtx, pos: RelBlockPos) {
     }
     let limit = blocks.min(MAX_CHAIN);
     let floor_placed = !ctx.world.is_block_standable(pos.down(1));
-    pillar_move(ctx, pos, limit, floor_placed);
-    bridge_move(ctx, pos, limit);
+    pillar_move(ctx, pos, limit, floor_placed, settings);
+    bridge_move(ctx, pos, limit, settings);
+    if settings.allow_parkour && settings.allow_parkour_place && !floor_placed {
+        parkour_place_move(ctx, pos, settings);
+    }
 }
 
-fn pillar_move(ctx: &mut MovesCtx, pos: RelBlockPos, limit: u32, floor_placed: bool) {
+fn pillar_move(ctx: &mut MovesCtx, pos: RelBlockPos, limit: u32, floor_placed: bool, settings: &SearchSettings) {
     // Jumping off a slab doesn't get the feet above the block being placed.
     if !floor_placed && !ctx.world.is_block_solid(pos.down(1)) {
         return;
@@ -229,11 +235,11 @@ fn pillar_move(ctx: &mut MovesCtx, pos: RelBlockPos, limit: u32, floor_placed: b
     }
     ctx.edges.push(Edge {
         movement: Movement { target, data: MoveData { execute: &execute_pillar, is_reached: &placed_is_reached } },
-        cost: *JUMP_ONE_BLOCK_COST + JUMP_PENALTY + PLACE_BLOCK_COST + head + headroom,
+        cost: *JUMP_ONE_BLOCK_COST + settings.jump_penalty + settings.place_penalty + head + headroom,
     });
 }
 
-fn bridge_move(ctx: &mut MovesCtx, pos: RelBlockPos, limit: u32) {
+fn bridge_move(ctx: &mut MovesCtx, pos: RelBlockPos, limit: u32, settings: &SearchSettings) {
     for dir in CardinalDirection::iter() {
         let step = RelBlockPos::new(dir.x(), 0, dir.z());
         let target = pos + step;
@@ -266,8 +272,62 @@ fn bridge_move(ctx: &mut MovesCtx, pos: RelBlockPos, limit: u32) {
         }
         ctx.edges.push(Edge {
             movement: Movement { target, data: MoveData { execute: &execute_bridge, is_reached: &placed_is_reached } },
-            cost: SNEAK_ONE_BLOCK_COST + PLACE_BLOCK_COST + passing,
+            cost: SNEAK_ONE_BLOCK_COST + settings.place_penalty + passing,
         });
+    }
+}
+
+/// Baritone's parkour place: jump a gap whose far side has no floor, placing the landing
+/// block mid-jump against a block next to it (below it, beyond it, or beside it: never the
+/// one behind, the bot can't turn around that fast).
+fn parkour_place_move(ctx: &mut MovesCtx, pos: RelBlockPos, settings: &SearchSettings) {
+    // Jumps need a solid floor to push off and headroom above.
+    if !ctx.world.is_block_solid(pos.down(1)) || !ctx.world.is_block_passable(pos.up(2)) {
+        return;
+    }
+    let max_jump = if settings.allow_sprint { 4 } else { 3 };
+    for dir in CardinalDirection::iter() {
+        let step = RelBlockPos::new(dir.x(), 0, dir.z());
+        let adjacent = pos + step;
+        // A floor next to the bot is a walk, not a jump.
+        if ctx.world.is_block_standable(adjacent.down(1))
+            || !(0..3).all(|y| ctx.world.is_block_passable(adjacent.up(y)))
+        {
+            continue;
+        }
+        // The farthest landing the jump can reach over open air, as Baritone checks it.
+        let mut verified = 1;
+        for i in 2..=max_jump {
+            let dest = pos + step * i as i16;
+            if !(0..4).all(|y| ctx.world.is_block_passable(dest.up(y))) || ctx.world.is_block_standable(dest.down(1)) {
+                break;
+            }
+            verified = i;
+        }
+        for i in (2..=verified).rev() {
+            let dest = pos + step * i as i16;
+            let fill = dest.down(1);
+            if !is_replaceable(ctx.world.get_block_state(fill)) {
+                continue;
+            }
+            let back = fill + RelBlockPos::new(-dir.x(), 0, -dir.z());
+            let supported = [fill.down(1), fill + step, fill + RelBlockPos::new(dir.z(), 0, dir.x()), fill + RelBlockPos::new(-dir.z(), 0, -dir.x())]
+                .into_iter()
+                .any(|n| n != back && ctx.world.is_block_solid(n));
+            if !supported {
+                continue;
+            }
+            let walk = match i {
+                2 => WALK_ONE_BLOCK_COST * 2.,
+                3 => WALK_ONE_BLOCK_COST * 3.,
+                _ => SPRINT_ONE_BLOCK_COST * 4.,
+            };
+            ctx.edges.push(Edge {
+                movement: Movement { target: dest, data: MoveData { execute: &execute_parkour_place, is_reached: &parkour_place_is_reached } },
+                cost: walk + settings.place_penalty + settings.jump_penalty,
+            });
+            break;
+        }
     }
 }
 
@@ -359,6 +419,59 @@ fn execute_bridge(mut ctx: ExecuteCtx) {
     request_place(&mut ctx, support, face);
 }
 
+/// Like Azalea's parkour move, plus putting the landing block in while airborne: past the
+/// take-off block, look at the support's face and place as soon as the feet are above it.
+fn execute_parkour_place(mut ctx: ExecuteCtx) {
+    let ExecuteCtx { target, start, position, .. } = ctx;
+    let fill = target.down(1);
+    let distance = (target.x - start.x).abs().max((target.z - start.z).abs());
+    let dir = travel_direction(start, start + BlockPos::new((target.x - start.x).signum(), 0, (target.z - start.z).signum()), position);
+    let take_off = start + BlockPos::new(dir.x() as i32, 0, dir.z() as i32);
+    let feet = player_pos_to_block_pos(position);
+    hold_throwaway(&mut ctx);
+    if distance >= 4 {
+        ctx.sprint(SprintDirection::Forward);
+    } else {
+        ctx.walk(WalkDirection::Forward);
+    }
+    let from_start = (position.x - start.center().x).abs().max((position.z - start.center().z).abs());
+    if feet != start && feet != take_off && position.y - (start.y as f64) < 0.094 && from_start < 0.85 && ctx.physics.on_ground() {
+        // Back on the start block's edge without having jumped: line up again.
+        ctx.look_at(start.center());
+        return;
+    }
+    let airborne = !ctx.physics.on_ground() && feet != start;
+    let placed = !is_replaceable(ctx.get_block_state(fill));
+    if airborne && !placed {
+        let forward = Direction::from(dir);
+        let back = forward.opposite();
+        let order = [Direction::Down, forward, Direction::from(dir.left()), Direction::from(dir.right())];
+        if let Some((support, face)) = find_support(&ctx, fill, &order).filter(|(s, _)| *s != fill.offset_with_direction(back)) {
+            let aim = face_center(support, face);
+            // Keep the yaw on the landing so the jump flies straight, and only pitch down.
+            let eye = position.up(1.62);
+            let toward = target.center();
+            let flat = Vec3::new(toward.x - eye.x, 0., toward.z - eye.z);
+            let flat_len = flat.horizontal_distance_squared().sqrt().max(0.01);
+            let aim_flat = Vec3::new(aim.x - eye.x, 0., aim.z - eye.z).horizontal_distance_squared().sqrt();
+            ctx.look_at_exact(eye + flat * (aim_flat.max(0.3) / flat_len) + Vec3::new(0., aim.y - eye.y, 0.));
+            if position.y > fill.y as f64 + 1.02 {
+                request_place(&mut ctx, support, face);
+            }
+            return;
+        }
+    }
+    ctx.look_at(target.center());
+    let required = if distance <= 2 { 0. } else { 0.6 };
+    if feet == take_off && from_start > required && ctx.physics.on_ground() {
+        ctx.jump();
+    }
+}
+
+fn parkour_place_is_reached(IsReachedCtx { target, position, physics, .. }: IsReachedCtx) -> bool {
+    player_pos_to_block_pos(position) == target && (physics.on_ground() || (position.y - target.y as f64) < 0.094)
+}
+
 /// The direction of a bridge move. A patched path can start the move from somewhere that isn't
 /// the neighboring block, so fall back to the direction from the bot to the target.
 fn travel_direction(start: BlockPos, target: BlockPos, position: Vec3) -> CardinalDirection {
@@ -406,20 +519,31 @@ fn face_center(block: BlockPos, face: Direction) -> Vec3 {
     block.center() + face.normal_vec3() * 0.5
 }
 
-/// Get a throwaway block into the selected hotbar slot: select one already in the hotbar, or
-/// move one in from the main inventory (into an empty slot, or one not holding gear, whose item
-/// goes back where the block was).
+/// Get a throwaway block into the selected hotbar slot.
 fn hold_throwaway(ctx: &mut ExecuteCtx) {
-    ctx.commands.entity(ctx.entity).queue(|mut entity: EntityWorldMut<'_>| {
+    hold(ctx, |item| throwaway_block(item).is_some());
+}
+
+/// Get an item `wanted` accepts into the selected hotbar slot: select one already in the hotbar,
+/// or move one in from the main inventory (into an empty slot, or one not holding gear, whose
+/// item goes back where the wanted one was).
+pub(super) fn hold(ctx: &mut ExecuteCtx, wanted: fn(ItemKind) -> bool) {
+    let entity = ctx.entity;
+    hold_with(ctx.commands, entity, wanted);
+}
+
+/// [`hold`] from any system.
+pub(super) fn hold_with(commands: &mut Commands, entity: Entity, wanted: fn(ItemKind) -> bool) {
+    commands.entity(entity).queue(move |mut entity: EntityWorldMut<'_>| {
         let id = entity.id();
         let Some(inventory) = entity.get::<Inventory>() else { return };
         let menu = &inventory.inventory_menu;
         let hotbar = |i: usize| menu.slot(HOTBAR_START + i).cloned().unwrap_or_default();
         let selected = inventory.selected_hotbar_slot as usize;
-        if throwaway_block(hotbar(selected).kind()).is_some() {
+        if wanted(hotbar(selected).kind()) {
             return;
         }
-        let (move_from, slot) = if let Some(slot) = (0..9).find(|&i| throwaway_block(hotbar(i).kind()).is_some()) {
+        let (move_from, slot) = if let Some(slot) = (0..9).find(|&i| wanted(hotbar(i).kind())) {
             (None, slot)
         } else {
             // Inventory clicks only work with no container open and nothing on the cursor.
@@ -428,7 +552,7 @@ fn hold_throwaway(ctx: &mut ExecuteCtx) {
             }
             let Some(from) = Player::INVENTORY_WITHOUT_HOTBAR_SLOTS
                 .clone()
-                .find(|&i| menu.slot(i).is_some_and(|item| throwaway_block(item.kind()).is_some()))
+                .find(|&i| menu.slot(i).is_some_and(|item| wanted(item.kind())))
             else {
                 return;
             };
@@ -669,5 +793,23 @@ mod tests {
         }
         assert_eq!(block_at(&simulation, start), BlockKind::Air);
         assert_eq!(held_dirt(&simulation), 64);
+    }
+
+    #[test]
+    fn parkour_place_lands_a_jump_with_no_floor() {
+        use azalea::pathfinder::goals::BlockPosGoal;
+
+        use crate::{config::Config, pathing::sim::World};
+        let mut config = Config::default();
+        config.pathing.allow_parkour_place = true;
+        // A two-block gap whose far side has no floor, just a block lower down to place on.
+        let mut world = World::floor(0..=0, 70, 0..=0);
+        world.set(BlockPos::new(3, 69, 0), BlockKind::Stone.into());
+        let goal = BlockPos::new(3, 71, 0);
+        let mut sim = world.simulate_with(BlockPos::new(0, 71, 0), &[(ItemKind::Dirt, 64)], true, BlockPosGoal(goal), Some(SearchSettings::from_config(&config)));
+        assert!(sim.reaches(goal, 300), "ended at {}", sim.position());
+        assert_eq!(BlockKind::from(sim.block(BlockPos::new(3, 70, 0))), BlockKind::Dirt);
+        // One block, mid-jump: no bridge across.
+        assert_eq!(sim.count(ItemKind::Dirt), 63);
     }
 }

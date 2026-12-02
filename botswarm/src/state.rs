@@ -90,6 +90,8 @@ pub struct State {
     pub job: Arc<AtomicU64>,
     pub eating: Arc<AtomicBool>,
     pub fleeing: Arc<AtomicBool>,
+    /// `pause`: the order is kept but the bot stands still until `unpause` (or `resume`).
+    pub paused: Arc<AtomicBool>,
     pub blocking: Arc<AtomicBool>,
     /// Ticks spent trying to jump for a critical hit.
     pub crit_jumps: Arc<AtomicU8>,
@@ -193,6 +195,8 @@ pub struct SwarmState {
     pub creative: Arc<AtomicU8>,
     /// Bots being hit by mobs (bot name → where, when), so others nearby can come and help.
     pub under_attack: Arc<Mutex<HashMap<String, (Vec3, Instant)>>>,
+    /// `sel` boxes, shared by every bot.
+    pub selections: Arc<crate::selection::Selections>,
 }
 
 impl Default for auth::Auth {

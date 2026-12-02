@@ -23,24 +23,28 @@ mod combat;
 mod commands;
 mod config;
 mod craft;
+mod elytra;
 mod entities;
 mod farm;
 mod fly;
 mod gamemode;
 mod guard;
-mod home;
 mod inventory;
 mod jobs;
+mod memory;
 mod mine;
 mod nav;
 mod outbox;
 mod pathing;
 mod place;
 mod schematic;
+mod selection;
+mod settings;
 mod state;
 mod supply;
 mod survival;
 mod upload;
+mod waypoints;
 
 use state::{CreativeOverride, Mode, State, SwarmState};
 
@@ -77,7 +81,16 @@ async fn main() -> AppExit {
     let mut builder = SwarmBuilder::new()
         .set_handler(handle)
         .set_swarm_handler(swarm_handle)
-        .add_plugins((cheats::CheatsPlugin, pathing::SwimPlugin, pathing::PlaceMovesPlugin, flight_speed, fly::FlightPlugin));
+        .add_plugins((
+            cheats::CheatsPlugin,
+            pathing::SwimPlugin,
+            pathing::PlaceMovesPlugin,
+            pathing::PathingPlugin,
+            flight_speed,
+            fly::FlightPlugin,
+            elytra::ElytraPlugin,
+            memory::MemoryPlugin::new(server),
+        ));
     let mut names = Vec::new();
     for email in &emails {
         // First run prints a microsoft.com link per account; after that the login is cached.
@@ -148,6 +161,11 @@ async fn handle(bot: Client, event: azalea::Event, state: State) -> eyre::Result
             }
         }
         azalea::Event::Spawn => jobs::on_spawn(&bot, &state),
+        azalea::Event::Death(_) => {
+            if let Ok(pos) = bot.position() {
+                let _ = waypoints::on_death(pos.into(), &waypoints::dimension(&bot));
+            }
+        }
         azalea::Event::Tick => on_tick(&bot, &state)?,
         _ => {}
     }
